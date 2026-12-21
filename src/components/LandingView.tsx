@@ -2,6 +2,10 @@ import { useMemo, useState } from 'react';
 import { ArrowRight, RotateCcw } from 'lucide-react';
 import { computeDebtSummary, formatRupiah } from '../shared/debtSimplifier.ts';
 
+import heroDinnerImg from '../assets/images/hero_dinner_split_1797834426721.jpg';
+import groupKosImg from '../assets/images/group_kos_living_1797834428804.jpg';
+import groupTripImg from '../assets/images/group_trip_coffee_1797834430222.jpg';
+
 interface DemoCardInfo {
   inviteCode: string;
   name: string;
@@ -16,9 +20,9 @@ interface DemoCardInfo {
 }
 
 const DEMO_IMAGES: Record<string, string> = {
-  'demo-kos': '/src/assets/images/group_kos_living_1797834428804.jpg',
-  'demo-makan': '/src/assets/images/hero_dinner_split_1797834426721.jpg',
-  'demo-trip': '/src/assets/images/group_trip_coffee_1797834430222.jpg',
+  'demo-kos': groupKosImg,
+  'demo-makan': heroDinnerImg,
+  'demo-trip': groupTripImg,
 };
 
 const CATEGORY_LABELS: Record<string, string> = {
@@ -106,9 +110,8 @@ export function LandingView({ demos, onGetStarted, onOpenDemo }: LandingViewProp
           <div className="lg:col-span-6">
             <div className="relative h-64 sm:h-80 lg:h-full lg:min-h-[380px] rounded-2xl overflow-hidden border border-slate-200 bg-gradient-to-br from-slate-200 to-teal-100">
               <img
-                src="/src/assets/images/hero_dinner_split_1797834426721.jpg"
+                src={heroDinnerImg}
                 alt="Teman-teman makan bareng sambil membagi tagihan di meja kafe"
-                referrerPolicy="no-referrer"
                 className="w-full h-full object-cover"
               />
               <div className="absolute inset-0 bg-gradient-to-t from-slate-900/75 via-slate-900/20 to-transparent" />
@@ -296,9 +299,8 @@ export function LandingView({ demos, onGetStarted, onOpenDemo }: LandingViewProp
             >
               <div className="h-44 w-full bg-gradient-to-br from-slate-200 to-slate-100 overflow-hidden">
                 <img
-                  src={DEMO_IMAGES[demo.inviteCode] ?? '/src/assets/images/hero_dinner_split_1797834426721.jpg'}
+                  src={DEMO_IMAGES[demo.inviteCode] ?? heroDinnerImg}
                   alt={demo.name}
-                  referrerPolicy="no-referrer"
                   className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-300"
                 />
               </div>

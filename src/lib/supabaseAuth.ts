@@ -65,18 +65,25 @@ export async function getSupabaseBrowserClient(): Promise<SupabaseClient | null>
         return cachedClient;
       }
       try {
-        const res = await fetch('/api/meta');
-        if (!res.ok) return null;
+        const res = await fetch('/api/meta', { cache: 'no-store' });
+        if (!res.ok) {
+          clientPromise = null;
+          return null;
+        }
         const data = (await res.json()) as {
           supabaseUrl?: string | null;
           supabasePublishableKey?: string | null;
         };
         const url = String(data.supabaseUrl ?? '').trim();
         const key = String(data.supabasePublishableKey ?? '').trim();
-        if (!url || !key) return null;
+        if (!url || !key) {
+          clientPromise = null;
+          return null;
+        }
         cachedClient = createBrowserSupabase(url, key);
         return cachedClient;
       } catch {
+        clientPromise = null;
         return null;
       }
     })();
