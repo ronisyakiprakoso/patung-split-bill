@@ -1,0 +1,6 @@
+{
+  "name": "Patung — Aplikasi Patungan & Bagi Tagihan",
+  "description": "Catat siapa bayar apa, bagi rata/persentase/nominal, dan sederhanakan jumlah transfer utang otomatis dengan link grup tanpa wajib daftar dan tombol bagikan ke WhatsApp.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
