@@ -116,3 +116,23 @@ export interface GroupDetail {
   expenses: ExpenseItem[];
   summary: DebtSummary;
 }
+
+export interface ReceiptItem {
+  id: string;
+  name: string;
+  quantity: number;
+  unitPrice: number;
+  lineTotal: number;
+}
+
+export interface ScannedReceipt {
+  merchantName: string;
+  receiptDate: string | null;
+  items: ReceiptItem[];
+  subtotal: number;
+  tax: number;
+  serviceCharge: number;
+  discount: number;
+  total: number;
+  imagePreviewUrl?: string | null;
+}

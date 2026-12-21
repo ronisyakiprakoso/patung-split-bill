@@ -1,60 +1,67 @@
 import { relations } from 'drizzle-orm';
 import {
-  boolean,
+  bigint,
+  date,
+  foreignKey,
   index,
-  integer,
+  pgEnum,
   pgTable,
+  primaryKey,
   real,
-  serial,
   text,
   timestamp,
+  unique,
 } from 'drizzle-orm/pg-core';
 
+export const splitTypeEnum = pgEnum('split_type', ['equal', 'exact', 'percent']);
+
 export const users = pgTable('users', {
-  id: serial('id').primaryKey(),
-  uid: text('uid').notNull().unique(),
+  id: bigint('id', { mode: 'number' }).generatedAlwaysAsIdentity().primaryKey(),
+  name: text('name').notNull(),
   email: text('email').notNull(),
-  displayName: text('display_name').notNull(),
+  passwordHash: text('password_hash'),
+  googleId: text('google_id').unique(),
   photoUrl: text('photo_url'),
   bankName: text('bank_name'),
   accountNumber: text('account_number'),
-  createdAt: timestamp('created_at').defaultNow().notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
-export const groups = pgTable(
-  'groups',
+export const splitGroups = pgTable(
+  'split_groups',
   {
-    id: serial('id').primaryKey(),
+    id: bigint('id', { mode: 'number' }).generatedAlwaysAsIdentity().primaryKey(),
     name: text('name').notNull(),
     description: text('description'),
-    category: text('category').notNull().default('makan'), // 'makan' | 'kos' | 'iuran' | 'liburan' | 'lainnya'
-    currency: text('currency').notNull().default('IDR'),
+    category: text('category').notNull().default('makan'),
     inviteCode: text('invite_code').notNull().unique(),
-    ownerId: integer('owner_id')
-      .references(() => users.id, { onDelete: 'cascade' })
+    createdBy: bigint('created_by', { mode: 'number' })
+      .references(() => users.id)
       .notNull(),
-    isArchived: boolean('is_archived').notNull().default(false),
-    createdAt: timestamp('created_at').defaultNow().notNull(),
-    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+    archivedAt: timestamp('archived_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
   },
-  (table) => [index('groups_owner_idx').on(table.ownerId)],
+  (table) => [index('split_groups_created_by_idx').on(table.createdBy)],
 );
 
 export const groupMembers = pgTable(
   'group_members',
   {
-    id: serial('id').primaryKey(),
-    groupId: integer('group_id')
-      .references(() => groups.id, { onDelete: 'cascade' })
+    id: bigint('id', { mode: 'number' }).generatedAlwaysAsIdentity().primaryKey(),
+    groupId: bigint('group_id', { mode: 'number' })
+      .references(() => splitGroups.id, { onDelete: 'cascade' })
       .notNull(),
-    userId: integer('user_id').references(() => users.id, { onDelete: 'set null' }),
-    name: text('name').notNull(),
-    role: text('role').notNull().default('member'), // 'owner' | 'member'
+    userId: bigint('user_id', { mode: 'number' }).references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    displayName: text('display_name').notNull(),
     paymentNote: text('payment_note'),
-    createdAt: timestamp('created_at').defaultNow().notNull(),
+    joinedAt: timestamp('joined_at', { withTimezone: true }).defaultNow().notNull(),
+    leftAt: timestamp('left_at', { withTimezone: true }),
   },
   (table) => [
-    index('group_members_group_idx').on(table.groupId),
+    unique('group_members_id_group_id_uq').on(table.id, table.groupId),
     index('group_members_user_idx').on(table.userId),
   ],
 );
@@ -62,68 +69,108 @@ export const groupMembers = pgTable(
 export const expenses = pgTable(
   'expenses',
   {
-    id: serial('id').primaryKey(),
-    groupId: integer('group_id')
-      .references(() => groups.id, { onDelete: 'cascade' })
+    id: bigint('id', { mode: 'number' }).generatedAlwaysAsIdentity().primaryKey(),
+    groupId: bigint('group_id', { mode: 'number' })
+      .references(() => splitGroups.id, { onDelete: 'cascade' })
       .notNull(),
-    paidByMemberId: integer('paid_by_member_id')
-      .references(() => groupMembers.id, { onDelete: 'cascade' })
+    paidBy: bigint('paid_by', { mode: 'number' }).notNull(),
+    createdBy: bigint('created_by', { mode: 'number' })
+      .references(() => users.id)
       .notNull(),
-    title: text('title').notNull(),
-    category: text('category').notNull().default('umum'),
-    amount: integer('amount').notNull(), // Integer Rupiah
-    splitMethod: text('split_method').notNull().default('equal'), // 'equal' | 'percentage' | 'exact'
-    expenseDate: text('expense_date').notNull(), // YYYY-MM-DD
+    description: text('description').notNull(),
+    category: text('category').notNull().default('Umum'),
+    amount: bigint('amount', { mode: 'number' }).notNull(),
+    split: splitTypeEnum('split').notNull().default('equal'),
+    expenseDate: date('expense_date').notNull(),
     notes: text('notes'),
-    isSettlement: boolean('is_settlement').notNull().default(false),
-    createdByUserId: integer('created_by_user_id').references(() => users.id, {
-      onDelete: 'set null',
-    }),
-    createdAt: timestamp('created_at').defaultNow().notNull(),
+    deletedAt: timestamp('deleted_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   },
-  (table) => [index('expenses_group_idx').on(table.groupId)],
+  (table) => [
+    unique('expenses_id_group_id_uq').on(table.id, table.groupId),
+    foreignKey({
+      columns: [table.paidBy, table.groupId],
+      foreignColumns: [groupMembers.id, groupMembers.groupId],
+      name: 'expenses_paid_by_group_fk',
+    }),
+    index('expenses_paid_by_idx').on(table.paidBy),
+  ],
 );
 
 export const expenseSplits = pgTable(
   'expense_splits',
   {
-    id: serial('id').primaryKey(),
-    expenseId: integer('expense_id')
-      .references(() => expenses.id, { onDelete: 'cascade' })
-      .notNull(),
-    memberId: integer('member_id')
-      .references(() => groupMembers.id, { onDelete: 'cascade' })
-      .notNull(),
-    shareAmount: integer('share_amount').notNull(), // Integer Rupiah
+    expenseId: bigint('expense_id', { mode: 'number' }).notNull(),
+    groupId: bigint('group_id', { mode: 'number' }).notNull(),
+    memberId: bigint('member_id', { mode: 'number' }).notNull(),
+    shareAmount: bigint('share_amount', { mode: 'number' }).notNull(),
     percentage: real('percentage'),
-    createdAt: timestamp('created_at').defaultNow().notNull(),
   },
   (table) => [
-    index('expense_splits_expense_idx').on(table.expenseId),
+    primaryKey({ columns: [table.expenseId, table.memberId] }),
+    foreignKey({
+      columns: [table.expenseId, table.groupId],
+      foreignColumns: [expenses.id, expenses.groupId],
+      name: 'expense_splits_expense_group_fk',
+    }).onDelete('cascade'),
+    foreignKey({
+      columns: [table.memberId, table.groupId],
+      foreignColumns: [groupMembers.id, groupMembers.groupId],
+      name: 'expense_splits_member_group_fk',
+    }),
     index('expense_splits_member_idx').on(table.memberId),
+  ],
+);
+
+export const settlements = pgTable(
+  'settlements',
+  {
+    id: bigint('id', { mode: 'number' }).generatedAlwaysAsIdentity().primaryKey(),
+    groupId: bigint('group_id', { mode: 'number' })
+      .references(() => splitGroups.id, { onDelete: 'cascade' })
+      .notNull(),
+    fromMember: bigint('from_member', { mode: 'number' }).notNull(),
+    toMember: bigint('to_member', { mode: 'number' }).notNull(),
+    amount: bigint('amount', { mode: 'number' }).notNull(),
+    note: text('note'),
+    settledAt: timestamp('settled_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    foreignKey({
+      columns: [table.fromMember, table.groupId],
+      foreignColumns: [groupMembers.id, groupMembers.groupId],
+      name: 'settlements_from_member_group_fk',
+    }),
+    foreignKey({
+      columns: [table.toMember, table.groupId],
+      foreignColumns: [groupMembers.id, groupMembers.groupId],
+      name: 'settlements_to_member_group_fk',
+    }),
+    index('settlements_group_idx').on(table.groupId),
   ],
 );
 
 // Drizzle ORM Relations
 export const usersRelations = relations(users, ({ many }) => ({
-  ownedGroups: many(groups),
+  createdGroups: many(splitGroups),
   memberships: many(groupMembers),
   createdExpenses: many(expenses),
 }));
 
-export const groupsRelations = relations(groups, ({ one, many }) => ({
-  owner: one(users, {
-    fields: [groups.ownerId],
+export const splitGroupsRelations = relations(splitGroups, ({ one, many }) => ({
+  creator: one(users, {
+    fields: [splitGroups.createdBy],
     references: [users.id],
   }),
   members: many(groupMembers),
   expenses: many(expenses),
+  settlements: many(settlements),
 }));
 
 export const groupMembersRelations = relations(groupMembers, ({ one, many }) => ({
-  group: one(groups, {
+  group: one(splitGroups, {
     fields: [groupMembers.groupId],
-    references: [groups.id],
+    references: [splitGroups.id],
   }),
   user: one(users, {
     fields: [groupMembers.userId],
@@ -134,16 +181,16 @@ export const groupMembersRelations = relations(groupMembers, ({ one, many }) => 
 }));
 
 export const expensesRelations = relations(expenses, ({ one, many }) => ({
-  group: one(groups, {
+  group: one(splitGroups, {
     fields: [expenses.groupId],
-    references: [groups.id],
+    references: [splitGroups.id],
   }),
-  paidBy: one(groupMembers, {
-    fields: [expenses.paidByMemberId],
+  payer: one(groupMembers, {
+    fields: [expenses.paidBy],
     references: [groupMembers.id],
   }),
-  createdBy: one(users, {
-    fields: [expenses.createdByUserId],
+  creator: one(users, {
+    fields: [expenses.createdBy],
     references: [users.id],
   }),
   splits: many(expenseSplits),
@@ -156,6 +203,21 @@ export const expenseSplitsRelations = relations(expenseSplits, ({ one }) => ({
   }),
   member: one(groupMembers, {
     fields: [expenseSplits.memberId],
+    references: [groupMembers.id],
+  }),
+}));
+
+export const settlementsRelations = relations(settlements, ({ one }) => ({
+  group: one(splitGroups, {
+    fields: [settlements.groupId],
+    references: [splitGroups.id],
+  }),
+  from: one(groupMembers, {
+    fields: [settlements.fromMember],
+    references: [groupMembers.id],
+  }),
+  to: one(groupMembers, {
+    fields: [settlements.toMember],
     references: [groupMembers.id],
   }),
 }));

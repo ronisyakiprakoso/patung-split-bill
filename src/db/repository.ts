@@ -1,7 +1,34 @@
 import crypto from 'node:crypto';
-import { and, desc, eq, inArray } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, or } from 'drizzle-orm';
 import { getDb, isDatabaseConfigured } from './index.ts';
-import { expenses, expenseSplits, groupMembers, groups, users } from './schema.ts';
+import { getSupabaseAdmin, isSupabaseRestConfigured } from './supabaseClient.ts';
+import { DuplicateMemberNameError, mapDbError, RepositoryError } from './errors.ts';
+import {
+  sbAddMember,
+  sbCreateExpense,
+  sbCreateGroup,
+  sbCreateSettlement,
+  sbDeleteExpense,
+  sbDeleteGroup,
+  sbDeleteMember,
+  sbDeleteSettlement,
+  sbGetGroupDetailById,
+  sbGetGroupDetailByInviteCode,
+  sbJoinGroupByInviteCode,
+  sbListUserGroups,
+  sbUpdateExpense,
+  sbUpdateMember,
+  sbUpdateUserProfile,
+  sbUpsertUser,
+} from './supabaseRestAdapter.ts';
+import {
+  expenses,
+  expenseSplits,
+  groupMembers,
+  settlements,
+  splitGroups,
+  users,
+} from './schema.ts';
 import { computeDebtSummary } from '../shared/debtSimplifier.ts';
 import type {
   ExpenseItem,
@@ -14,9 +41,36 @@ import type {
   UserProfile,
 } from '../shared/types.ts';
 
-function generateInviteCode(): string {
-  return crypto.randomBytes(6).toString('base64url').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8).toLowerCase();
+type DbSplitType = 'equal' | 'exact' | 'percent';
+
+function toDbSplitType(method: SplitMethod): DbSplitType {
+  if (method === 'percentage') return 'percent';
+  return method;
 }
+
+function fromDbSplitType(split: string): SplitMethod {
+  if (split === 'percent') return 'percentage';
+  if (split === 'exact') return 'exact';
+  return 'equal';
+}
+
+function generateInviteCode(): string {
+  return crypto
+    .randomBytes(6)
+    .toString('base64url')
+    .replace(/[^a-zA-Z0-9]/g, '')
+    .slice(0, 8)
+    .toLowerCase();
+}
+
+function isPgErrorCode(error: unknown, code: string): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  if ('code' in error && (error as { code?: unknown }).code === code) return true;
+  if ('cause' in error) return isPgErrorCode((error as { cause?: unknown }).cause, code);
+  return false;
+}
+
+export { DuplicateMemberNameError, RepositoryError };
 
 export interface CreateGroupInput {
   name: string;
@@ -33,8 +87,14 @@ export interface UpsertExpenseInput {
   splitMethod: SplitMethod;
   expenseDate: string;
   notes?: string | null;
-  isSettlement?: boolean;
   splits: Array<{ memberId: number; shareAmount: number; percentage: number | null }>;
+}
+
+export interface CreateSettlementInput {
+  fromMemberId: number;
+  toMemberId: number;
+  amount: number;
+  note?: string | null;
 }
 
 // ---------- In-memory preview fallback (used ONLY when DATABASE_URL is unset) ----------
@@ -46,10 +106,9 @@ interface MemGroup {
   name: string;
   description: string | null;
   category: GroupCategory;
-  currency: string;
   inviteCode: string;
-  ownerId: number;
-  isArchived: boolean;
+  createdBy: number;
+  archivedAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -57,31 +116,40 @@ interface MemMember {
   id: number;
   groupId: number;
   userId: number | null;
-  name: string;
-  role: MemberRole;
+  displayName: string;
   paymentNote: string | null;
-  createdAt: Date;
+  joinedAt: Date;
+  leftAt: Date | null;
 }
 interface MemExpense {
   id: number;
   groupId: number;
-  paidByMemberId: number;
-  title: string;
+  paidBy: number;
+  createdBy: number;
+  description: string;
   category: string;
   amount: number;
-  splitMethod: SplitMethod;
+  split: DbSplitType;
   expenseDate: string;
   notes: string | null;
-  isSettlement: boolean;
-  createdByUserId: number | null;
+  deletedAt: Date | null;
   createdAt: Date;
 }
 interface MemSplit {
-  id: number;
   expenseId: number;
+  groupId: number;
   memberId: number;
   shareAmount: number;
   percentage: number | null;
+}
+interface MemSettlement {
+  id: number;
+  groupId: number;
+  fromMember: number;
+  toMember: number;
+  amount: number;
+  note: string | null;
+  settledAt: Date;
 }
 
 const mem = {
@@ -90,7 +158,8 @@ const mem = {
   groups: new Map<number, MemGroup>(),
   members: new Map<number, MemMember>(),
   expenses: new Map<number, MemExpense>(),
-  splits: new Map<number, MemSplit>(),
+  splits: [] as MemSplit[],
+  settlements: new Map<number, MemSettlement>(),
 };
 
 function nextMemId(): number {
@@ -103,101 +172,160 @@ function buildGroupDetailFromRecords(
     name: string;
     description: string | null;
     category: string;
-    currency: string;
     inviteCode: string;
-    ownerId: number;
+    createdBy: number;
   },
   memberRows: Array<{
     id: number;
     groupId: number;
     userId: number | null;
-    name: string;
-    role: string;
+    displayName: string;
     paymentNote: string | null;
+    leftAt: Date | null;
   }>,
   expenseRows: Array<{
     id: number;
     groupId: number;
-    paidByMemberId: number;
-    title: string;
+    paidBy: number;
+    description: string;
     category: string;
     amount: number;
-    splitMethod: string;
+    split: string;
     expenseDate: string;
     notes: string | null;
-    isSettlement: boolean;
     createdAt: Date;
   }>,
   splitRows: Array<{
-    id: number;
     expenseId: number;
     memberId: number;
     shareAmount: number;
     percentage: number | null;
   }>,
+  settlementRows: Array<{
+    id: number;
+    groupId: number;
+    fromMember: number;
+    toMember: number;
+    amount: number;
+    note: string | null;
+    settledAt: Date;
+  }>,
   currentUserId: number | null,
 ): GroupDetail {
   const memberNameMap = new Map<number, string>();
-  const formattedMembers: GroupMember[] = memberRows.map((m) => {
-    memberNameMap.set(m.id, m.name);
-    return {
-      id: m.id,
-      groupId: m.groupId,
-      userId: m.userId,
-      name: m.name,
-      role: (m.role === 'owner' ? 'owner' : 'member') as MemberRole,
-      paymentNote: m.paymentNote,
-      isCurrentUser: currentUserId !== null && m.userId === currentUserId,
-    };
-  });
+  const formattedMembers: GroupMember[] = memberRows
+    .filter((m) => m.leftAt === null)
+    .map((m) => {
+      memberNameMap.set(m.id, m.displayName);
+      const isCreatorMember = m.userId !== null && Number(m.userId) === Number(groupRow.createdBy);
+      return {
+        id: Number(m.id),
+        groupId: Number(m.groupId),
+        userId: m.userId !== null ? Number(m.userId) : null,
+        name: m.displayName,
+        role: (isCreatorMember ? 'owner' : 'member') as MemberRole,
+        paymentNote: m.paymentNote,
+        isCurrentUser: currentUserId !== null && Number(m.userId) === Number(currentUserId),
+      };
+    });
+
+  // Include left members in name lookup for historical expense records
+  for (const m of memberRows) {
+    if (!memberNameMap.has(Number(m.id))) {
+      memberNameMap.set(Number(m.id), m.displayName);
+    }
+  }
 
   const splitsByExpense = new Map<number, typeof splitRows>();
   for (const s of splitRows) {
-    const arr = splitsByExpense.get(s.expenseId) ?? [];
+    const key = Number(s.expenseId);
+    const arr = splitsByExpense.get(key) ?? [];
     arr.push(s);
-    splitsByExpense.set(s.expenseId, arr);
+    splitsByExpense.set(key, arr);
   }
 
-  const formattedExpenses: ExpenseItem[] = expenseRows.map((e) => ({
-    id: e.id,
-    groupId: e.groupId,
-    paidByMemberId: e.paidByMemberId,
-    paidByName: memberNameMap.get(e.paidByMemberId) ?? 'Anggota',
-    title: e.title,
-    category: e.category,
-    amount: e.amount,
-    splitMethod: e.splitMethod as SplitMethod,
-    expenseDate: e.expenseDate,
-    notes: e.notes,
-    isSettlement: e.isSettlement,
-    createdAt: e.createdAt.toISOString(),
-    splits: (splitsByExpense.get(e.id) ?? []).map((s) => ({
-      id: s.id,
-      expenseId: s.expenseId,
-      memberId: s.memberId,
-      shareAmount: s.shareAmount,
-      percentage: s.percentage,
-    })),
-  }));
+  const regularExpenses: ExpenseItem[] = expenseRows.map((e) => {
+    const expId = Number(e.id);
+    const expSplits = splitsByExpense.get(expId) ?? [];
+    return {
+      id: expId,
+      groupId: Number(e.groupId),
+      paidByMemberId: Number(e.paidBy),
+      paidByName: memberNameMap.get(Number(e.paidBy)) ?? 'Anggota',
+      title: e.description,
+      category: e.category,
+      amount: Number(e.amount),
+      splitMethod: fromDbSplitType(e.split),
+      expenseDate: String(e.expenseDate).slice(0, 10),
+      notes: e.notes,
+      isSettlement: false,
+      createdAt: e.createdAt.toISOString(),
+      splits: expSplits.map((s, idx) => ({
+        id: expId * 1000 + idx + 1,
+        expenseId: expId,
+        memberId: Number(s.memberId),
+        shareAmount: Number(s.shareAmount),
+        percentage: s.percentage != null ? Number(s.percentage) : null,
+      })),
+    };
+  });
 
-  const isOwner = currentUserId !== null && groupRow.ownerId === currentUserId;
+  // Map settlements table rows as negative-id ExpenseItems for unified debt math & UI timeline
+  const settlementItems: ExpenseItem[] = settlementRows.map((st) => {
+    const stId = Number(st.id);
+    const fromId = Number(st.fromMember);
+    const toId = Number(st.toMember);
+    const fromName = memberNameMap.get(fromId) ?? 'Anggota';
+    const toName = memberNameMap.get(toId) ?? 'Anggota';
+    const amt = Number(st.amount);
+    return {
+      id: -stId,
+      groupId: Number(st.groupId),
+      paidByMemberId: fromId,
+      paidByName: fromName,
+      title: `Pelunasan ${fromName} → ${toName}`,
+      category: 'Pelunasan',
+      amount: amt,
+      splitMethod: 'exact',
+      expenseDate: st.settledAt.toISOString().slice(0, 10),
+      notes: st.note,
+      isSettlement: true,
+      createdAt: st.settledAt.toISOString(),
+      splits: [
+        {
+          id: -stId * 1000 - 1,
+          expenseId: -stId,
+          memberId: toId,
+          shareAmount: amt,
+          percentage: null,
+        },
+      ],
+    };
+  });
+
+  const combined = [...regularExpenses, ...settlementItems].sort(
+    (a, b) =>
+      b.expenseDate.localeCompare(a.expenseDate) || b.createdAt.localeCompare(a.createdAt),
+  );
+
+  const isOwner = currentUserId !== null && Number(groupRow.createdBy) === Number(currentUserId);
   const isMember =
     currentUserId !== null &&
-    (isOwner || formattedMembers.some((m) => m.userId === currentUserId));
+    (isOwner || formattedMembers.some((m) => m.userId === Number(currentUserId)));
 
   return {
-    id: groupRow.id,
+    id: Number(groupRow.id),
     name: groupRow.name,
     description: groupRow.description,
     category: groupRow.category as GroupCategory,
-    currency: groupRow.currency,
+    currency: 'IDR',
     inviteCode: groupRow.inviteCode,
     isOwner,
     canEdit: isMember,
     isMember,
     members: formattedMembers,
-    expenses: formattedExpenses,
-    summary: computeDebtSummary(formattedMembers, formattedExpenses),
+    expenses: combined,
+    summary: computeDebtSummary(formattedMembers, combined),
   };
 }
 
@@ -208,46 +336,94 @@ export async function upsertUser(
   photoUrl?: string | null,
 ): Promise<UserProfile> {
   const safeName = (displayName || email.split('@')[0] || 'Pengguna').trim().slice(0, 80);
+  const safeEmail = email.trim().toLowerCase();
   const db = getDb();
+  if (!db) {
+    const sb = getSupabaseAdmin();
+    if (sb) return sbUpsertUser(sb, uid, email, displayName, photoUrl);
+  }
 
   if (db) {
     try {
-      const existing = await db.select().from(users).where(eq(users.uid, uid)).limit(1);
-      if (existing.length > 0) {
-        const updated = await db
+      const existingByUid = await db.select().from(users).where(eq(users.googleId, uid)).limit(1);
+      if (existingByUid.length > 0) {
+        const [updated] = await db
           .update(users)
           .set({
-            email,
-            photoUrl: photoUrl ?? existing[0].photoUrl,
+            email: safeEmail,
+            photoUrl: photoUrl ?? existingByUid[0].photoUrl,
           })
-          .where(eq(users.uid, uid))
+          .where(eq(users.id, existingByUid[0].id))
           .returning();
-        return updated[0];
+        return {
+          id: Number(updated.id),
+          uid: updated.googleId ?? uid,
+          email: updated.email,
+          displayName: updated.name,
+          photoUrl: updated.photoUrl,
+          bankName: updated.bankName,
+          accountNumber: updated.accountNumber,
+        };
       }
 
-      const inserted = await db
+      // Check existing email so users_email_lower_uq never throws on re-linked accounts
+      const existingByEmail = await db
+        .select()
+        .from(users)
+        .where(eq(users.email, safeEmail))
+        .limit(1);
+      if (existingByEmail.length > 0) {
+        const [updated] = await db
+          .update(users)
+          .set({
+            googleId: uid,
+            photoUrl: photoUrl ?? existingByEmail[0].photoUrl,
+          })
+          .where(eq(users.id, existingByEmail[0].id))
+          .returning();
+        return {
+          id: Number(updated.id),
+          uid: updated.googleId ?? uid,
+          email: updated.email,
+          displayName: updated.name,
+          photoUrl: updated.photoUrl,
+          bankName: updated.bankName,
+          accountNumber: updated.accountNumber,
+        };
+      }
+
+      const [inserted] = await db
         .insert(users)
         .values({
-          uid,
-          email,
-          displayName: safeName,
+          name: safeName,
+          email: safeEmail,
+          googleId: uid,
           photoUrl: photoUrl ?? null,
         })
         .onConflictDoUpdate({
-          target: users.uid,
-          set: { email },
+          target: users.googleId,
+          set: { email: safeEmail },
         })
         .returning();
-      return inserted[0];
+
+      return {
+        id: Number(inserted.id),
+        uid: inserted.googleId ?? uid,
+        email: inserted.email,
+        displayName: inserted.name,
+        photoUrl: inserted.photoUrl,
+        bankName: inserted.bankName,
+        accountNumber: inserted.accountNumber,
+      };
     } catch (error) {
       console.error('Supabase user upsert error:', error);
-      throw new Error('Gagal menyinkronkan profil pengguna.', { cause: error });
+      throw mapDbError(error, 'Gagal menyinkronkan profil pengguna.');
     }
   }
 
   for (const u of mem.users.values()) {
     if (u.uid === uid) {
-      u.email = email;
+      u.email = safeEmail;
       if (photoUrl) u.photoUrl = photoUrl;
       return {
         id: u.id,
@@ -265,7 +441,7 @@ export async function upsertUser(
   const created: MemUser = {
     id,
     uid,
-    email,
+    email: safeEmail,
     displayName: safeName,
     photoUrl: photoUrl ?? null,
     bankName: null,
@@ -289,22 +465,34 @@ export async function updateUserProfile(
   input: { displayName: string; bankName: string | null; accountNumber: string | null },
 ): Promise<UserProfile> {
   const db = getDb();
+  if (!db) {
+    const sb = getSupabaseAdmin();
+    if (sb) return sbUpdateUserProfile(sb, userId, input);
+  }
   if (db) {
     try {
       const [updated] = await db
         .update(users)
         .set({
-          displayName: input.displayName,
+          name: input.displayName,
           bankName: input.bankName,
           accountNumber: input.accountNumber,
         })
         .where(eq(users.id, userId))
         .returning();
       if (!updated) throw new Error('Pengguna tidak ditemukan.');
-      return updated;
+      return {
+        id: Number(updated.id),
+        uid: updated.googleId ?? '',
+        email: updated.email,
+        displayName: updated.name,
+        photoUrl: updated.photoUrl,
+        bankName: updated.bankName,
+        accountNumber: updated.accountNumber,
+      };
     } catch (error) {
       console.error('Supabase updateUserProfile error:', error);
-      throw new Error('Gagal memperbarui profil.', { cause: error });
+      throw mapDbError(error, 'Gagal memperbarui profil.');
     }
   }
 
@@ -326,30 +514,33 @@ export async function updateUserProfile(
 
 export async function listUserGroups(userId: number): Promise<GroupSummaryCard[]> {
   const db = getDb();
+  if (!db) {
+    const sb = getSupabaseAdmin();
+    if (sb) return sbListUserGroups(sb, userId);
+  }
   if (db) {
     try {
       const memberships = await db
         .select({ groupId: groupMembers.groupId })
         .from(groupMembers)
-        .where(eq(groupMembers.userId, userId));
+        .where(and(eq(groupMembers.userId, userId), isNull(groupMembers.leftAt)));
       const ownedRows = await db
-        .select({ id: groups.id })
-        .from(groups)
-        .where(eq(groups.ownerId, userId));
+        .select({ id: splitGroups.id })
+        .from(splitGroups)
+        .where(and(eq(splitGroups.createdBy, userId), isNull(splitGroups.archivedAt)));
 
       const groupIdSet = new Set<number>([
-        ...memberships.map((m) => m.groupId),
-        ...ownedRows.map((g) => g.id),
+        ...memberships.map((m) => Number(m.groupId)),
+        ...ownedRows.map((g) => Number(g.id)),
       ]);
-
       if (groupIdSet.size === 0) return [];
       const ids = Array.from(groupIdSet);
 
       const groupRows = await db
         .select()
-        .from(groups)
-        .where(and(inArray(groups.id, ids), eq(groups.isArchived, false)))
-        .orderBy(desc(groups.updatedAt));
+        .from(splitGroups)
+        .where(and(inArray(splitGroups.id, ids), isNull(splitGroups.archivedAt)))
+        .orderBy(desc(splitGroups.updatedAt));
 
       const memberRows = await db
         .select()
@@ -359,55 +550,81 @@ export async function listUserGroups(userId: number): Promise<GroupSummaryCard[]
       const expenseRows = await db
         .select()
         .from(expenses)
-        .where(inArray(expenses.groupId, ids));
+        .where(and(inArray(expenses.groupId, ids), isNull(expenses.deletedAt)));
 
-      const expIds = expenseRows.map((e) => e.id);
+      const expIds = expenseRows.map((e) => Number(e.id));
       const splitRows = expIds.length
         ? await db.select().from(expenseSplits).where(inArray(expenseSplits.expenseId, expIds))
         : [];
 
+      const settlementRows = await db
+        .select()
+        .from(settlements)
+        .where(inArray(settlements.groupId, ids));
+
       return groupRows.map((g) => {
-        const gMembers = memberRows.filter((m) => m.groupId === g.id);
-        const gExpenses = expenseRows.filter((e) => e.groupId === g.id);
-        const gExpIdSet = new Set(gExpenses.map((e) => e.id));
-        const gSplits = splitRows.filter((s) => gExpIdSet.has(s.expenseId));
-        const detail = buildGroupDetailFromRecords(g, gMembers, gExpenses, gSplits, userId);
+        const gId = Number(g.id);
+        const gMembers = memberRows.filter((m) => Number(m.groupId) === gId);
+        const gExpenses = expenseRows.filter((e) => Number(e.groupId) === gId);
+        const gExpIdSet = new Set(gExpenses.map((e) => Number(e.id)));
+        const gSplits = splitRows.filter((s) => gExpIdSet.has(Number(s.expenseId)));
+        const gSettlements = settlementRows.filter((s) => Number(s.groupId) === gId);
+
+        const detail = buildGroupDetailFromRecords(
+          g,
+          gMembers,
+          gExpenses,
+          gSplits,
+          gSettlements,
+          userId,
+        );
         const myMember = detail.members.find((m) => m.userId === userId);
         const myBal = myMember
           ? detail.summary.balances.find((b) => b.memberId === myMember.id)?.netBalance ?? 0
           : 0;
 
         return {
-          id: g.id,
+          id: gId,
           name: g.name,
           description: g.description,
           category: g.category as GroupCategory,
-          currency: g.currency,
+          currency: 'IDR',
           inviteCode: g.inviteCode,
           memberCount: detail.members.length,
-          expenseCount: detail.expenses.filter((e) => !e.isSettlement).length,
+          expenseCount: gExpenses.length,
           totalExpense: detail.summary.totalExpense,
           myNetBalance: myBal,
-          isOwner: g.ownerId === userId,
+          isOwner: Number(g.createdBy) === userId,
           updatedAt: g.updatedAt.toISOString(),
         };
       });
     } catch (error) {
       console.error('Supabase listUserGroups error:', error);
-      throw new Error('Gagal memuat daftar grup.', { cause: error });
+      throw mapDbError(error, 'Gagal memuat daftar grup.');
     }
   }
 
   const results: GroupSummaryCard[] = [];
   for (const g of mem.groups.values()) {
-    if (g.isArchived) continue;
+    if (g.archivedAt !== null) continue;
     const gMembers = Array.from(mem.members.values()).filter((m) => m.groupId === g.id);
-    const isRelated = g.ownerId === userId || gMembers.some((m) => m.userId === userId);
+    const isRelated =
+      g.createdBy === userId || gMembers.some((m) => m.userId === userId && m.leftAt === null);
     if (!isRelated) continue;
-    const gExpenses = Array.from(mem.expenses.values()).filter((e) => e.groupId === g.id);
+    const gExpenses = Array.from(mem.expenses.values()).filter(
+      (e) => e.groupId === g.id && e.deletedAt === null,
+    );
     const gExpIdSet = new Set(gExpenses.map((e) => e.id));
-    const gSplits = Array.from(mem.splits.values()).filter((s) => gExpIdSet.has(s.expenseId));
-    const detail = buildGroupDetailFromRecords(g, gMembers, gExpenses, gSplits, userId);
+    const gSplits = mem.splits.filter((s) => gExpIdSet.has(s.expenseId));
+    const gSettlements = Array.from(mem.settlements.values()).filter((s) => s.groupId === g.id);
+    const detail = buildGroupDetailFromRecords(
+      g,
+      gMembers,
+      gExpenses,
+      gSplits,
+      gSettlements,
+      userId,
+    );
     const myMember = detail.members.find((m) => m.userId === userId);
     const myBal = myMember
       ? detail.summary.balances.find((b) => b.memberId === myMember.id)?.netBalance ?? 0
@@ -418,13 +635,13 @@ export async function listUserGroups(userId: number): Promise<GroupSummaryCard[]
       name: g.name,
       description: g.description,
       category: g.category,
-      currency: g.currency,
+      currency: 'IDR',
       inviteCode: g.inviteCode,
       memberCount: detail.members.length,
-      expenseCount: detail.expenses.filter((e) => !e.isSettlement).length,
+      expenseCount: gExpenses.length,
       totalExpense: detail.summary.totalExpense,
       myNetBalance: myBal,
-      isOwner: g.ownerId === userId,
+      isOwner: g.createdBy === userId,
       updatedAt: g.updatedAt.toISOString(),
     });
   }
@@ -436,48 +653,52 @@ export async function createGroup(owner: UserProfile, input: CreateGroupInput): 
   const inviteCode = generateInviteCode();
   const ownerNote =
     owner.bankName && owner.accountNumber ? `${owner.bankName} ${owner.accountNumber}` : null;
-  const cleanedExtras = Array.from(
-    new Set(
-      input.memberNames
-        .map((n) => n.trim())
-        .filter((n) => n.length > 0 && n.toLowerCase() !== owner.displayName.toLowerCase()),
-    ),
-  );
+
+  const seenLower = new Set<string>([owner.displayName.trim().toLowerCase()]);
+  const cleanedExtras: string[] = [];
+  for (const raw of input.memberNames) {
+    const trimmed = raw.trim();
+    const key = trimmed.toLowerCase();
+    if (!trimmed || seenLower.has(key)) continue;
+    seenLower.add(key);
+    cleanedExtras.push(trimmed);
+  }
 
   const db = getDb();
+  if (!db) {
+    const sb = getSupabaseAdmin();
+    if (sb) return sbCreateGroup(sb, owner, input);
+  }
   if (db) {
     try {
       const createdId = await db.transaction(async (tx) => {
         const [newGroup] = await tx
-          .insert(groups)
+          .insert(splitGroups)
           .values({
             name: input.name,
             description: input.description ?? null,
             category: input.category,
-            currency: 'IDR',
             inviteCode,
-            ownerId: owner.id,
+            createdBy: owner.id,
           })
           .returning();
 
         await tx.insert(groupMembers).values([
           {
-            groupId: newGroup.id,
+            groupId: Number(newGroup.id),
             userId: owner.id,
-            name: owner.displayName,
-            role: 'owner',
+            displayName: owner.displayName,
             paymentNote: ownerNote,
           },
-          ...cleanedExtras.map((memberName) => ({
-            groupId: newGroup.id,
+          ...cleanedExtras.map((displayName) => ({
+            groupId: Number(newGroup.id),
             userId: null,
-            name: memberName,
-            role: 'member' as const,
+            displayName,
             paymentNote: null,
           })),
         ]);
 
-        return newGroup.id;
+        return Number(newGroup.id);
       });
 
       const detail = await getGroupDetailById(createdId, owner.id);
@@ -485,7 +706,7 @@ export async function createGroup(owner: UserProfile, input: CreateGroupInput): 
       return detail;
     } catch (error) {
       console.error('Supabase createGroup error:', error);
-      throw new Error('Gagal membuat grup baru.', { cause: error });
+      throw mapDbError(error, 'Gagal membuat grup baru.');
     }
   }
 
@@ -496,10 +717,9 @@ export async function createGroup(owner: UserProfile, input: CreateGroupInput): 
     name: input.name,
     description: input.description ?? null,
     category: input.category,
-    currency: 'IDR',
     inviteCode,
-    ownerId: owner.id,
-    isArchived: false,
+    createdBy: owner.id,
+    archivedAt: null,
     createdAt: now,
     updatedAt: now,
   });
@@ -509,22 +729,22 @@ export async function createGroup(owner: UserProfile, input: CreateGroupInput): 
     id: ownerMemberId,
     groupId,
     userId: owner.id,
-    name: owner.displayName,
-    role: 'owner',
+    displayName: owner.displayName,
     paymentNote: ownerNote,
-    createdAt: now,
+    joinedAt: now,
+    leftAt: null,
   });
 
-  for (const name of cleanedExtras) {
+  for (const displayName of cleanedExtras) {
     const mid = nextMemId();
     mem.members.set(mid, {
       id: mid,
       groupId,
       userId: null,
-      name,
-      role: 'member',
+      displayName,
       paymentNote: null,
-      createdAt: now,
+      joinedAt: now,
+      leftAt: null,
     });
   }
 
@@ -538,39 +758,65 @@ export async function getGroupDetailById(
   currentUserId: number | null,
 ): Promise<GroupDetail | null> {
   const db = getDb();
+  if (!db) {
+    const sb = getSupabaseAdmin();
+    if (sb) return sbGetGroupDetailById(sb, groupId, currentUserId);
+  }
   if (db) {
     try {
-      const [g] = await db.select().from(groups).where(eq(groups.id, groupId)).limit(1);
+      const [g] = await db
+        .select()
+        .from(splitGroups)
+        .where(and(eq(splitGroups.id, groupId), isNull(splitGroups.archivedAt)))
+        .limit(1);
       if (!g) return null;
+
       const gMembers = await db
         .select()
         .from(groupMembers)
-        .where(eq(groupMembers.groupId, g.id));
+        .where(eq(groupMembers.groupId, Number(g.id)));
       const gExpenses = await db
         .select()
         .from(expenses)
-        .where(eq(expenses.groupId, g.id))
+        .where(and(eq(expenses.groupId, Number(g.id)), isNull(expenses.deletedAt)))
         .orderBy(desc(expenses.expenseDate), desc(expenses.createdAt));
-      const expIds = gExpenses.map((e) => e.id);
+      const expIds = gExpenses.map((e) => Number(e.id));
       const gSplits = expIds.length
         ? await db.select().from(expenseSplits).where(inArray(expenseSplits.expenseId, expIds))
         : [];
-      return buildGroupDetailFromRecords(g, gMembers, gExpenses, gSplits, currentUserId);
+      const gSettlements = await db
+        .select()
+        .from(settlements)
+        .where(eq(settlements.groupId, Number(g.id)))
+        .orderBy(desc(settlements.settledAt));
+
+      return buildGroupDetailFromRecords(
+        g,
+        gMembers,
+        gExpenses,
+        gSplits,
+        gSettlements,
+        currentUserId,
+      );
     } catch (error) {
       console.error('Supabase getGroupDetailById error:', error);
-      throw new Error('Gagal memuat detail grup.', { cause: error });
+      throw mapDbError(error, 'Gagal memuat detail grup.');
     }
   }
 
   const g = mem.groups.get(groupId);
-  if (!g) return null;
+  if (!g || g.archivedAt !== null) return null;
   const gMembers = Array.from(mem.members.values()).filter((m) => m.groupId === g.id);
   const gExpenses = Array.from(mem.expenses.values())
-    .filter((e) => e.groupId === g.id)
+    .filter((e) => e.groupId === g.id && e.deletedAt === null)
     .sort((a, b) => b.expenseDate.localeCompare(a.expenseDate) || b.id - a.id);
   const gExpIdSet = new Set(gExpenses.map((e) => e.id));
-  const gSplits = Array.from(mem.splits.values()).filter((s) => gExpIdSet.has(s.expenseId));
-  return buildGroupDetailFromRecords(g, gMembers, gExpenses, gSplits, currentUserId);
+  const gSplits = mem.splits.filter((s) => gExpIdSet.has(s.expenseId));
+  const gSettlements = Array.from(mem.settlements.values())
+    .filter((s) => s.groupId === g.id)
+    .sort((a, b) => b.settledAt.getTime() - a.settledAt.getTime());
+
+  return buildGroupDetailFromRecords(g, gMembers, gExpenses, gSplits, gSettlements, currentUserId);
 }
 
 export async function getGroupDetailByInviteCode(
@@ -578,23 +824,27 @@ export async function getGroupDetailByInviteCode(
   currentUserId: number | null,
 ): Promise<GroupDetail | null> {
   const db = getDb();
+  if (!db) {
+    const sb = getSupabaseAdmin();
+    if (sb) return sbGetGroupDetailByInviteCode(sb, inviteCode, currentUserId);
+  }
   if (db) {
     try {
       const [g] = await db
-        .select()
-        .from(groups)
-        .where(eq(groups.inviteCode, inviteCode))
+        .select({ id: splitGroups.id })
+        .from(splitGroups)
+        .where(and(eq(splitGroups.inviteCode, inviteCode), isNull(splitGroups.archivedAt)))
         .limit(1);
       if (!g) return null;
-      return await getGroupDetailById(g.id, currentUserId);
+      return await getGroupDetailById(Number(g.id), currentUserId);
     } catch (error) {
       console.error('Supabase getGroupDetailByInviteCode error:', error);
-      throw new Error('Gagal memuat grup dari link undangan.', { cause: error });
+      throw mapDbError(error, 'Gagal memuat grup dari link undangan.');
     }
   }
 
   for (const g of mem.groups.values()) {
-    if (g.inviteCode === inviteCode) {
+    if (g.inviteCode === inviteCode && g.archivedAt === null) {
       return getGroupDetailById(g.id, currentUserId);
     }
   }
@@ -606,6 +856,11 @@ export async function joinGroupByInviteCode(
   user: UserProfile,
   claimMemberId?: number,
 ): Promise<GroupDetail | null> {
+  const dbEarly = getDb();
+  if (!dbEarly) {
+    const sb = getSupabaseAdmin();
+    if (sb) return sbJoinGroupByInviteCode(sb, inviteCode, user, claimMemberId);
+  }
   const detail = await getGroupDetailByInviteCode(inviteCode, user.id);
   if (!detail) return null;
   if (detail.isMember) return detail;
@@ -622,32 +877,37 @@ export async function joinGroupByInviteCode(
             .from(groupMembers)
             .where(and(eq(groupMembers.id, claimMemberId), eq(groupMembers.groupId, detail.id)))
             .limit(1);
-          if (target && target.userId === null) {
+          if (target && target.userId === null && target.leftAt === null) {
             await tx
               .update(groupMembers)
               .set({ userId: user.id, paymentNote: target.paymentNote ?? note })
-              .where(eq(groupMembers.id, target.id));
+              .where(eq(groupMembers.id, Number(target.id)));
             return;
           }
+        }
+        // Avoid duplicate display name collision against group_members_name_uq
+        const lowerExisting = new Set(detail.members.map((m) => m.name.toLowerCase()));
+        let uniqueName = user.displayName;
+        if (lowerExisting.has(uniqueName.toLowerCase())) {
+          uniqueName = `${user.displayName} (${user.email.split('@')[0].slice(0, 6)})`;
         }
         await tx.insert(groupMembers).values({
           groupId: detail.id,
           userId: user.id,
-          name: user.displayName,
-          role: 'member',
+          displayName: uniqueName,
           paymentNote: note,
         });
       });
       return await getGroupDetailById(detail.id, user.id);
     } catch (error) {
       console.error('Supabase joinGroup error:', error);
-      throw new Error('Gagal bergabung ke grup.', { cause: error });
+      throw mapDbError(error, 'Gagal bergabung ke grup.');
     }
   }
 
   if (claimMemberId) {
     const target = mem.members.get(claimMemberId);
-    if (target && target.groupId === detail.id && target.userId === null) {
+    if (target && target.groupId === detail.id && target.userId === null && target.leftAt === null) {
       target.userId = user.id;
       if (!target.paymentNote && note) target.paymentNote = note;
       return getGroupDetailById(detail.id, user.id);
@@ -658,10 +918,10 @@ export async function joinGroupByInviteCode(
     id: mid,
     groupId: detail.id,
     userId: user.id,
-    name: user.displayName,
-    role: 'member',
+    displayName: user.displayName,
     paymentNote: note,
-    createdAt: new Date(),
+    joinedAt: new Date(),
+    leftAt: null,
   });
   return getGroupDetailById(detail.id, user.id);
 }
@@ -672,6 +932,10 @@ export async function addMemberToGroup(
   paymentNote: string | null,
 ): Promise<GroupMember> {
   const db = getDb();
+  if (!db) {
+    const sb = getSupabaseAdmin();
+    if (sb) return sbAddMember(sb, groupId, name, paymentNote, DuplicateMemberNameError);
+  }
   if (db) {
     try {
       const [inserted] = await db
@@ -679,35 +943,42 @@ export async function addMemberToGroup(
         .values({
           groupId,
           userId: null,
-          name,
-          role: 'member',
+          displayName: name,
           paymentNote,
         })
         .returning();
-      await db.update(groups).set({ updatedAt: new Date() }).where(eq(groups.id, groupId));
+      await db.update(splitGroups).set({ updatedAt: new Date() }).where(eq(splitGroups.id, groupId));
       return {
-        id: inserted.id,
-        groupId: inserted.groupId,
-        userId: inserted.userId,
-        name: inserted.name,
-        role: inserted.role as MemberRole,
+        id: Number(inserted.id),
+        groupId: Number(inserted.groupId),
+        userId: inserted.userId !== null ? Number(inserted.userId) : null,
+        name: inserted.displayName,
+        role: 'member',
         paymentNote: inserted.paymentNote,
       };
     } catch (error) {
+      if (isPgErrorCode(error, '23505')) {
+        throw new DuplicateMemberNameError();
+      }
       console.error('Supabase addMember error:', error);
-      throw new Error('Gagal menambahkan anggota.', { cause: error });
+      throw mapDbError(error, 'Gagal menambahkan anggota.');
     }
   }
+
+  const dup = Array.from(mem.members.values()).some(
+    (m) => m.groupId === groupId && m.displayName.toLowerCase() === name.toLowerCase(),
+  );
+  if (dup) throw new DuplicateMemberNameError();
 
   const id = nextMemId();
   const created: MemMember = {
     id,
     groupId,
     userId: null,
-    name,
-    role: 'member',
+    displayName: name,
     paymentNote,
-    createdAt: new Date(),
+    joinedAt: new Date(),
+    leftAt: null,
   };
   mem.members.set(id, created);
   const g = mem.groups.get(groupId);
@@ -716,8 +987,8 @@ export async function addMemberToGroup(
     id: created.id,
     groupId: created.groupId,
     userId: created.userId,
-    name: created.name,
-    role: created.role,
+    name: created.displayName,
+    role: 'member',
     paymentNote: created.paymentNote,
   };
 }
@@ -729,65 +1000,98 @@ export async function updateMemberInGroup(
   paymentNote: string | null,
 ): Promise<GroupMember | null> {
   const db = getDb();
+  if (!db) {
+    const sb = getSupabaseAdmin();
+    if (sb) return sbUpdateMember(sb, groupId, memberId, name, paymentNote, DuplicateMemberNameError);
+  }
   if (db) {
     try {
       const [updated] = await db
         .update(groupMembers)
-        .set({ name, paymentNote })
+        .set({ displayName: name, paymentNote })
         .where(and(eq(groupMembers.id, memberId), eq(groupMembers.groupId, groupId)))
         .returning();
       if (!updated) return null;
       return {
-        id: updated.id,
-        groupId: updated.groupId,
-        userId: updated.userId,
-        name: updated.name,
-        role: updated.role as MemberRole,
+        id: Number(updated.id),
+        groupId: Number(updated.groupId),
+        userId: updated.userId !== null ? Number(updated.userId) : null,
+        name: updated.displayName,
+        role: 'member',
         paymentNote: updated.paymentNote,
       };
     } catch (error) {
+      if (isPgErrorCode(error, '23505')) {
+        throw new DuplicateMemberNameError();
+      }
       console.error('Supabase updateMember error:', error);
-      throw new Error('Gagal memperbarui data anggota.', { cause: error });
+      throw mapDbError(error, 'Gagal memperbarui data anggota.');
     }
   }
 
   const m = mem.members.get(memberId);
   if (!m || m.groupId !== groupId) return null;
-  m.name = name;
+  const dup = Array.from(mem.members.values()).some(
+    (other) =>
+      other.groupId === groupId &&
+      other.id !== memberId &&
+      other.displayName.toLowerCase() === name.toLowerCase(),
+  );
+  if (dup) throw new DuplicateMemberNameError();
+  m.displayName = name;
   m.paymentNote = paymentNote;
   return {
     id: m.id,
     groupId: m.groupId,
     userId: m.userId,
-    name: m.name,
-    role: m.role,
+    name: m.displayName,
+    role: 'member',
     paymentNote: m.paymentNote,
   };
 }
 
-export async function deleteMemberFromGroup(groupId: number, memberId: number): Promise<'deleted' | 'in_use' | 'not_found' | 'is_owner'> {
+export async function deleteMemberFromGroup(
+  groupId: number,
+  memberId: number,
+): Promise<'deleted' | 'in_use' | 'not_found' | 'is_owner'> {
   const db = getDb();
+  if (!db) {
+    const sb = getSupabaseAdmin();
+    if (sb) return sbDeleteMember(sb, groupId, memberId);
+  }
   if (db) {
     try {
+      const [groupRow] = await db
+        .select({ createdBy: splitGroups.createdBy })
+        .from(splitGroups)
+        .where(eq(splitGroups.id, groupId))
+        .limit(1);
       const [member] = await db
         .select()
         .from(groupMembers)
         .where(and(eq(groupMembers.id, memberId), eq(groupMembers.groupId, groupId)))
         .limit(1);
       if (!member) return 'not_found';
-      if (member.role === 'owner') return 'is_owner';
+      if (groupRow && member.userId !== null && Number(member.userId) === Number(groupRow.createdBy)) {
+        return 'is_owner';
+      }
 
       const [paidRef] = await db
         .select({ id: expenses.id })
         .from(expenses)
-        .where(eq(expenses.paidByMemberId, memberId))
+        .where(eq(expenses.paidBy, memberId))
         .limit(1);
       const [splitRef] = await db
-        .select({ id: expenseSplits.id })
+        .select({ memberId: expenseSplits.memberId })
         .from(expenseSplits)
         .where(eq(expenseSplits.memberId, memberId))
         .limit(1);
-      if (paidRef || splitRef) return 'in_use';
+      const [settleRef] = await db
+        .select({ id: settlements.id })
+        .from(settlements)
+        .where(or(eq(settlements.fromMember, memberId), eq(settlements.toMember, memberId)))
+        .limit(1);
+      if (paidRef || splitRef || settleRef) return 'in_use';
 
       await db.delete(groupMembers).where(eq(groupMembers.id, memberId));
       return 'deleted';
@@ -797,12 +1101,16 @@ export async function deleteMemberFromGroup(groupId: number, memberId: number): 
     }
   }
 
+  const g = mem.groups.get(groupId);
   const member = mem.members.get(memberId);
   if (!member || member.groupId !== groupId) return 'not_found';
-  if (member.role === 'owner') return 'is_owner';
-  const usedAsPayer = Array.from(mem.expenses.values()).some((e) => e.paidByMemberId === memberId);
-  const usedInSplit = Array.from(mem.splits.values()).some((s) => s.memberId === memberId);
-  if (usedAsPayer || usedInSplit) return 'in_use';
+  if (g && member.userId === g.createdBy) return 'is_owner';
+  const usedAsPayer = Array.from(mem.expenses.values()).some((e) => e.paidBy === memberId);
+  const usedInSplit = mem.splits.some((s) => s.memberId === memberId);
+  const usedInSettlement = Array.from(mem.settlements.values()).some(
+    (s) => s.fromMember === memberId || s.toMember === memberId,
+  );
+  if (usedAsPayer || usedInSplit || usedInSettlement) return 'in_use';
   mem.members.delete(memberId);
   return 'deleted';
 }
@@ -813,6 +1121,10 @@ export async function createExpenseInGroup(
   input: UpsertExpenseInput,
 ): Promise<number> {
   const db = getDb();
+  if (!db) {
+    const sb = getSupabaseAdmin();
+    if (sb) return sbCreateExpense(sb, groupId, userId, input);
+  }
   if (db) {
     try {
       return await db.transaction(async (tx) => {
@@ -820,33 +1132,38 @@ export async function createExpenseInGroup(
           .insert(expenses)
           .values({
             groupId,
-            paidByMemberId: input.paidByMemberId,
-            title: input.title,
+            paidBy: input.paidByMemberId,
+            createdBy: userId,
+            description: input.title,
             category: input.category,
             amount: input.amount,
-            splitMethod: input.splitMethod,
+            split: toDbSplitType(input.splitMethod),
             expenseDate: input.expenseDate,
             notes: input.notes ?? null,
-            isSettlement: Boolean(input.isSettlement),
-            createdByUserId: userId,
           })
           .returning();
 
+        // Composite FK (expense_id, group_id) + (member_id, group_id);
+        // trigger check_split_total() runs DEFERRABLE at COMMIT.
         await tx.insert(expenseSplits).values(
           input.splits.map((s) => ({
-            expenseId: inserted.id,
+            expenseId: Number(inserted.id),
+            groupId,
             memberId: s.memberId,
             shareAmount: s.shareAmount,
             percentage: s.percentage,
           })),
         );
 
-        await tx.update(groups).set({ updatedAt: new Date() }).where(eq(groups.id, groupId));
-        return inserted.id;
+        await tx
+          .update(splitGroups)
+          .set({ updatedAt: new Date() })
+          .where(eq(splitGroups.id, groupId));
+        return Number(inserted.id);
       });
     } catch (error) {
       console.error('Supabase createExpense error:', error);
-      throw new Error('Gagal menyimpan pengeluaran.', { cause: error });
+      throw mapDbError(error, 'Gagal menyimpan pengeluaran.');
     }
   }
 
@@ -854,23 +1171,22 @@ export async function createExpenseInGroup(
   mem.expenses.set(expenseId, {
     id: expenseId,
     groupId,
-    paidByMemberId: input.paidByMemberId,
-    title: input.title,
+    paidBy: input.paidByMemberId,
+    createdBy: userId,
+    description: input.title,
     category: input.category,
     amount: input.amount,
-    splitMethod: input.splitMethod,
+    split: toDbSplitType(input.splitMethod),
     expenseDate: input.expenseDate,
     notes: input.notes ?? null,
-    isSettlement: Boolean(input.isSettlement),
-    createdByUserId: userId,
+    deletedAt: null,
     createdAt: new Date(),
   });
 
   for (const s of input.splits) {
-    const sid = nextMemId();
-    mem.splits.set(sid, {
-      id: sid,
+    mem.splits.push({
       expenseId,
+      groupId,
       memberId: s.memberId,
       shareAmount: s.shareAmount,
       percentage: s.percentage,
@@ -888,21 +1204,31 @@ export async function updateExpenseInGroup(
   input: UpsertExpenseInput,
 ): Promise<boolean> {
   const db = getDb();
+  if (!db) {
+    const sb = getSupabaseAdmin();
+    if (sb) return sbUpdateExpense(sb, groupId, expenseId, input);
+  }
   if (db) {
     try {
       return await db.transaction(async (tx) => {
         const [updated] = await tx
           .update(expenses)
           .set({
-            paidByMemberId: input.paidByMemberId,
-            title: input.title,
+            paidBy: input.paidByMemberId,
+            description: input.title,
             category: input.category,
             amount: input.amount,
-            splitMethod: input.splitMethod,
+            split: toDbSplitType(input.splitMethod),
             expenseDate: input.expenseDate,
             notes: input.notes ?? null,
           })
-          .where(and(eq(expenses.id, expenseId), eq(expenses.groupId, groupId)))
+          .where(
+            and(
+              eq(expenses.id, expenseId),
+              eq(expenses.groupId, groupId),
+              isNull(expenses.deletedAt),
+            ),
+          )
           .returning();
         if (!updated) return false;
 
@@ -910,38 +1236,39 @@ export async function updateExpenseInGroup(
         await tx.insert(expenseSplits).values(
           input.splits.map((s) => ({
             expenseId,
+            groupId,
             memberId: s.memberId,
             shareAmount: s.shareAmount,
             percentage: s.percentage,
           })),
         );
-        await tx.update(groups).set({ updatedAt: new Date() }).where(eq(groups.id, groupId));
+        await tx
+          .update(splitGroups)
+          .set({ updatedAt: new Date() })
+          .where(eq(splitGroups.id, groupId));
         return true;
       });
     } catch (error) {
       console.error('Supabase updateExpense error:', error);
-      throw new Error('Gagal memperbarui pengeluaran.', { cause: error });
+      throw mapDbError(error, 'Gagal memperbarui pengeluaran.');
     }
   }
 
   const exp = mem.expenses.get(expenseId);
-  if (!exp || exp.groupId !== groupId) return false;
-  exp.paidByMemberId = input.paidByMemberId;
-  exp.title = input.title;
+  if (!exp || exp.groupId !== groupId || exp.deletedAt !== null) return false;
+  exp.paidBy = input.paidByMemberId;
+  exp.description = input.title;
   exp.category = input.category;
   exp.amount = input.amount;
-  exp.splitMethod = input.splitMethod;
+  exp.split = toDbSplitType(input.splitMethod);
   exp.expenseDate = input.expenseDate;
   exp.notes = input.notes ?? null;
 
-  for (const [sid, s] of mem.splits.entries()) {
-    if (s.expenseId === expenseId) mem.splits.delete(sid);
-  }
+  mem.splits = mem.splits.filter((s) => s.expenseId !== expenseId);
   for (const s of input.splits) {
-    const sid = nextMemId();
-    mem.splits.set(sid, {
-      id: sid,
+    mem.splits.push({
       expenseId,
+      groupId,
       memberId: s.memberId,
       shareAmount: s.shareAmount,
       percentage: s.percentage,
@@ -954,14 +1281,29 @@ export async function updateExpenseInGroup(
 
 export async function deleteExpenseFromGroup(groupId: number, expenseId: number): Promise<boolean> {
   const db = getDb();
+  if (!db) {
+    const sb = getSupabaseAdmin();
+    if (sb) return sbDeleteExpense(sb, groupId, expenseId);
+  }
   if (db) {
     try {
-      const deleted = await db
-        .delete(expenses)
-        .where(and(eq(expenses.id, expenseId), eq(expenses.groupId, groupId)))
+      // Soft delete keeps audit trail intact
+      const updated = await db
+        .update(expenses)
+        .set({ deletedAt: new Date() })
+        .where(
+          and(
+            eq(expenses.id, expenseId),
+            eq(expenses.groupId, groupId),
+            isNull(expenses.deletedAt),
+          ),
+        )
         .returning();
-      if (deleted.length === 0) return false;
-      await db.update(groups).set({ updatedAt: new Date() }).where(eq(groups.id, groupId));
+      if (updated.length === 0) return false;
+      await db
+        .update(splitGroups)
+        .set({ updatedAt: new Date() })
+        .where(eq(splitGroups.id, groupId));
       return true;
     } catch (error) {
       console.error('Supabase deleteExpense error:', error);
@@ -970,11 +1312,92 @@ export async function deleteExpenseFromGroup(groupId: number, expenseId: number)
   }
 
   const exp = mem.expenses.get(expenseId);
-  if (!exp || exp.groupId !== groupId) return false;
-  mem.expenses.delete(expenseId);
-  for (const [sid, s] of mem.splits.entries()) {
-    if (s.expenseId === expenseId) mem.splits.delete(sid);
+  if (!exp || exp.groupId !== groupId || exp.deletedAt !== null) return false;
+  exp.deletedAt = new Date();
+  const g = mem.groups.get(groupId);
+  if (g) g.updatedAt = new Date();
+  return true;
+}
+
+export async function createSettlementInGroup(
+  groupId: number,
+  input: CreateSettlementInput,
+): Promise<number> {
+  const db = getDb();
+  if (!db) {
+    const sb = getSupabaseAdmin();
+    if (sb) return sbCreateSettlement(sb, groupId, input);
   }
+  if (db) {
+    try {
+      return await db.transaction(async (tx) => {
+        const [inserted] = await tx
+          .insert(settlements)
+          .values({
+            groupId,
+            fromMember: input.fromMemberId,
+            toMember: input.toMemberId,
+            amount: input.amount,
+            note: input.note ?? null,
+          })
+          .returning();
+        await tx
+          .update(splitGroups)
+          .set({ updatedAt: new Date() })
+          .where(eq(splitGroups.id, groupId));
+        return Number(inserted.id);
+      });
+    } catch (error) {
+      console.error('Supabase createSettlement error:', error);
+      throw mapDbError(error, 'Gagal mencatat pelunasan.');
+    }
+  }
+
+  const id = nextMemId();
+  mem.settlements.set(id, {
+    id,
+    groupId,
+    fromMember: input.fromMemberId,
+    toMember: input.toMemberId,
+    amount: input.amount,
+    note: input.note ?? null,
+    settledAt: new Date(),
+  });
+  const g = mem.groups.get(groupId);
+  if (g) g.updatedAt = new Date();
+  return id;
+}
+
+export async function deleteSettlementFromGroup(
+  groupId: number,
+  settlementId: number,
+): Promise<boolean> {
+  const db = getDb();
+  if (!db) {
+    const sb = getSupabaseAdmin();
+    if (sb) return sbDeleteSettlement(sb, groupId, settlementId);
+  }
+  if (db) {
+    try {
+      const deleted = await db
+        .delete(settlements)
+        .where(and(eq(settlements.id, settlementId), eq(settlements.groupId, groupId)))
+        .returning();
+      if (deleted.length === 0) return false;
+      await db
+        .update(splitGroups)
+        .set({ updatedAt: new Date() })
+        .where(eq(splitGroups.id, groupId));
+      return true;
+    } catch (error) {
+      console.error('Supabase deleteSettlement error:', error);
+      throw new Error('Gagal menghapus pelunasan.', { cause: error });
+    }
+  }
+
+  const st = mem.settlements.get(settlementId);
+  if (!st || st.groupId !== groupId) return false;
+  mem.settlements.delete(settlementId);
   const g = mem.groups.get(groupId);
   if (g) g.updatedAt = new Date();
   return true;
@@ -982,32 +1405,35 @@ export async function deleteExpenseFromGroup(groupId: number, expenseId: number)
 
 export async function deleteGroupById(groupId: number): Promise<boolean> {
   const db = getDb();
+  if (!db) {
+    const sb = getSupabaseAdmin();
+    if (sb) return sbDeleteGroup(sb, groupId);
+  }
   if (db) {
     try {
-      const deleted = await db.delete(groups).where(eq(groups.id, groupId)).returning();
-      return deleted.length > 0;
+      // Soft-archive group so history stays preserved
+      const archived = await db
+        .update(splitGroups)
+        .set({ archivedAt: new Date(), updatedAt: new Date() })
+        .where(and(eq(splitGroups.id, groupId), isNull(splitGroups.archivedAt)))
+        .returning();
+      return archived.length > 0;
     } catch (error) {
       console.error('Supabase deleteGroup error:', error);
       throw new Error('Gagal menghapus grup.', { cause: error });
     }
   }
 
-  if (!mem.groups.has(groupId)) return false;
-  mem.groups.delete(groupId);
-  for (const [mid, m] of mem.members.entries()) {
-    if (m.groupId === groupId) mem.members.delete(mid);
-  }
-  const expIds = new Set<number>();
-  for (const [eid, e] of mem.expenses.entries()) {
-    if (e.groupId === groupId) {
-      expIds.add(eid);
-      mem.expenses.delete(eid);
-    }
-  }
-  for (const [sid, s] of mem.splits.entries()) {
-    if (expIds.has(s.expenseId)) mem.splits.delete(sid);
-  }
+  const g = mem.groups.get(groupId);
+  if (!g || g.archivedAt !== null) return false;
+  g.archivedAt = new Date();
   return true;
 }
 
-export { isDatabaseConfigured };
+export function getStorageMode(): 'supabase-postgres' | 'supabase-rest' | 'memory-preview' {
+  if (isDatabaseConfigured()) return 'supabase-postgres';
+  if (isSupabaseRestConfigured()) return 'supabase-rest';
+  return 'memory-preview';
+}
+
+export { isDatabaseConfigured, isSupabaseRestConfigured };

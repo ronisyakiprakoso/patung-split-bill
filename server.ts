@@ -9,14 +9,18 @@ import {
   addMemberToGroup,
   createExpenseInGroup,
   createGroup,
+  createSettlementInGroup,
   deleteExpenseFromGroup,
   deleteGroupById,
   deleteMemberFromGroup,
+  deleteSettlementFromGroup,
+  DuplicateMemberNameError,
   getGroupDetailById,
   getGroupDetailByInviteCode,
-  isDatabaseConfigured,
+  getStorageMode,
   joinGroupByInviteCode,
   listUserGroups,
+  RepositoryError,
   updateExpenseInGroup,
   updateMemberInGroup,
   updateUserProfile,
@@ -27,13 +31,14 @@ import {
   calculateEqualShares,
   calculatePercentageShares,
 } from './src/shared/debtSimplifier.ts';
+import { scanReceiptImage } from './src/lib/gemini.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
 app.disable('x-powered-by');
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '10mb' }));
 
 // Validation schemas
 const categoryEnum = z.enum(['makan', 'kos', 'iuran', 'liburan', 'lainnya']);
@@ -163,11 +168,49 @@ function computeValidatedSplits(
   return { ok: true, splits: exactSplits };
 }
 
+function sendRouteError(res: express.Response, error: unknown, fallback: string) {
+  if (error instanceof RepositoryError) {
+    res.status(error.status).json({ error: error.message });
+    return;
+  }
+  res.status(500).json({ error: fallback });
+}
+
 // ---------- Public Endpoints ----------
 app.get('/api/meta', (_req, res) => {
   res.json({
-    storage: isDatabaseConfigured() ? 'supabase-postgres' : 'memory-preview',
+    storage: getStorageMode(),
   });
+});
+
+const scanReceiptSchema = z.object({
+  imageBase64: z.string().min(100, 'Data foto struk tidak valid.').max(12_000_000),
+  mimeType: z.enum(['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif']),
+});
+
+app.post('/api/receipts/scan', async (req, res) => {
+  try {
+    const parsed = scanReceiptSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Format foto tidak didukung.' });
+      return;
+    }
+    const cleanBase64 = parsed.data.imageBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
+    const result = await scanReceiptImage(cleanBase64, parsed.data.mimeType);
+    res.json({ receipt: result });
+  } catch (error) {
+    console.error('POST /api/receipts/scan failed:', error);
+    const msg = error instanceof Error ? error.message : 'Gagal membaca foto struk.';
+    if (msg.includes('GEMINI_API_KEY')) {
+      res.status(503).json({
+        error: 'Layanan pemindai struk belum aktif karena kunci API belum terpasang di server.',
+      });
+      return;
+    }
+    res.status(500).json({
+      error: 'Gagal membaca foto struk. Pastikan foto cukup jelas lalu coba lagi.',
+    });
+  }
 });
 
 app.get('/api/public/demos', (_req, res) => {
@@ -197,7 +240,7 @@ app.get('/api/public/groups/:inviteCode', optionalAuth, async (req: AuthRequest,
     res.json({ group, isDemo: false });
   } catch (error) {
     console.error('GET /api/public/groups/:inviteCode failed:', error);
-    res.status(500).json({ error: 'Gagal memuat grup. Silakan coba lagi.' });
+    sendRouteError(res, error, 'Gagal memuat grup. Silakan coba lagi.');
   }
 });
 
@@ -208,7 +251,7 @@ app.get('/api/me', requireAuth, async (req: AuthRequest, res) => {
     res.json({ user });
   } catch (error) {
     console.error('GET /api/me failed:', error);
-    res.status(500).json({ error: 'Gagal memuat profil.' });
+    sendRouteError(res, error, 'Gagal memuat profil.');
   }
 });
 
@@ -232,7 +275,7 @@ app.patch('/api/me', requireAuth, async (req: AuthRequest, res) => {
     res.json({ user: updated });
   } catch (error) {
     console.error('PATCH /api/me failed:', error);
-    res.status(500).json({ error: 'Gagal memperbarui profil.' });
+    sendRouteError(res, error, 'Gagal memperbarui profil.');
   }
 });
 
@@ -248,7 +291,7 @@ app.get('/api/groups', requireAuth, async (req: AuthRequest, res) => {
     res.json({ groups });
   } catch (error) {
     console.error('GET /api/groups failed:', error);
-    res.status(500).json({ error: 'Gagal memuat daftar grup.' });
+    sendRouteError(res, error, 'Gagal memuat daftar grup.');
   }
 });
 
@@ -268,7 +311,7 @@ app.post('/api/groups', requireAuth, async (req: AuthRequest, res) => {
     res.status(201).json({ group });
   } catch (error) {
     console.error('POST /api/groups failed:', error);
-    res.status(500).json({ error: 'Gagal membuat grup.' });
+    sendRouteError(res, error, 'Gagal membuat grup.');
   }
 });
 
@@ -290,7 +333,7 @@ app.post('/api/public/groups/:inviteCode/join', requireAuth, async (req: AuthReq
     res.json({ group });
   } catch (error) {
     console.error('POST /api/public/groups/:inviteCode/join failed:', error);
-    res.status(500).json({ error: 'Gagal bergabung ke grup.' });
+    sendRouteError(res, error, 'Gagal bergabung ke grup.');
   }
 });
 
@@ -318,7 +361,7 @@ app.get('/api/groups/:groupId', requireAuth, async (req: AuthRequest, res) => {
     res.json({ group });
   } catch (error) {
     console.error('GET /api/groups/:groupId failed:', error);
-    res.status(500).json({ error: 'Gagal memuat grup.' });
+    sendRouteError(res, error, 'Gagal memuat grup.');
   }
 });
 
@@ -347,7 +390,7 @@ app.delete('/api/groups/:groupId', requireAuth, async (req: AuthRequest, res) =>
     res.json({ success: true });
   } catch (error) {
     console.error('DELETE /api/groups/:groupId failed:', error);
-    res.status(500).json({ error: 'Gagal menghapus grup.' });
+    sendRouteError(res, error, 'Gagal menghapus grup.');
   }
 });
 
@@ -378,8 +421,12 @@ app.post('/api/groups/:groupId/members', requireAuth, async (req: AuthRequest, r
     const updated = await getGroupDetailById(groupId, user.id);
     res.status(201).json({ member, group: updated });
   } catch (error) {
+    if (error instanceof DuplicateMemberNameError) {
+      res.status(409).json({ error: error.message });
+      return;
+    }
     console.error('POST /api/groups/:groupId/members failed:', error);
-    res.status(500).json({ error: 'Gagal menambah anggota.' });
+    sendRouteError(res, error, 'Gagal menambah anggota.');
   }
 });
 
@@ -410,8 +457,12 @@ app.patch('/api/groups/:groupId/members/:memberId', requireAuth, async (req: Aut
     const updated = await getGroupDetailById(groupId, user.id);
     res.json({ group: updated });
   } catch (error) {
+    if (error instanceof DuplicateMemberNameError) {
+      res.status(409).json({ error: error.message });
+      return;
+    }
     console.error('PATCH /api/groups/:groupId/members/:memberId failed:', error);
-    res.status(500).json({ error: 'Gagal memperbarui anggota.' });
+    sendRouteError(res, error, 'Gagal memperbarui anggota.');
   }
 });
 
@@ -452,7 +503,7 @@ app.delete('/api/groups/:groupId/members/:memberId', requireAuth, async (req: Au
     res.json({ group: updated });
   } catch (error) {
     console.error('DELETE /api/groups/:groupId/members/:memberId failed:', error);
-    res.status(500).json({ error: 'Gagal menghapus anggota.' });
+    sendRouteError(res, error, 'Gagal menghapus anggota.');
   }
 });
 
@@ -494,7 +545,6 @@ app.post('/api/groups/:groupId/expenses', requireAuth, async (req: AuthRequest, 
       splitMethod: parsed.data.splitMethod,
       expenseDate: parsed.data.expenseDate,
       notes: parsed.data.notes ?? null,
-      isSettlement: false,
       splits: validated.splits,
     });
 
@@ -502,7 +552,7 @@ app.post('/api/groups/:groupId/expenses', requireAuth, async (req: AuthRequest, 
     res.status(201).json({ group: updated });
   } catch (error) {
     console.error('POST /api/groups/:groupId/expenses failed:', error);
-    res.status(500).json({ error: 'Gagal menyimpan pengeluaran.' });
+    sendRouteError(res, error, 'Gagal menyimpan pengeluaran.');
   }
 });
 
@@ -554,7 +604,7 @@ app.put('/api/groups/:groupId/expenses/:expenseId', requireAuth, async (req: Aut
     res.json({ group: updated });
   } catch (error) {
     console.error('PUT /api/groups/:groupId/expenses/:expenseId failed:', error);
-    res.status(500).json({ error: 'Gagal memperbarui pengeluaran.' });
+    sendRouteError(res, error, 'Gagal memperbarui pengeluaran.');
   }
 });
 
@@ -581,7 +631,7 @@ app.delete('/api/groups/:groupId/expenses/:expenseId', requireAuth, async (req: 
     res.json({ group: updated });
   } catch (error) {
     console.error('DELETE /api/groups/:groupId/expenses/:expenseId failed:', error);
-    res.status(500).json({ error: 'Gagal menghapus pengeluaran.' });
+    sendRouteError(res, error, 'Gagal menghapus pengeluaran.');
   }
 });
 
@@ -614,23 +664,45 @@ app.post('/api/groups/:groupId/settlements', requireAuth, async (req: AuthReques
       return;
     }
 
-    await createExpenseInGroup(groupId, user.id, {
-      paidByMemberId: fromMember.id,
-      title: `Pelunasan ${fromMember.name} → ${toMember.name}`,
-      category: 'Pelunasan',
+    await createSettlementInGroup(groupId, {
+      fromMemberId: fromMember.id,
+      toMemberId: toMember.id,
       amount: parsed.data.amount,
-      splitMethod: 'exact',
-      expenseDate: parsed.data.expenseDate ?? getTodayIso(),
-      notes: parsed.data.notes ?? 'Pembayaran utang sudah ditransfer',
-      isSettlement: true,
-      splits: [{ memberId: toMember.id, shareAmount: parsed.data.amount, percentage: null }],
+      note: parsed.data.notes ?? 'Pembayaran utang sudah ditransfer',
     });
 
     const updated = await getGroupDetailById(groupId, user.id);
     res.status(201).json({ group: updated });
   } catch (error) {
     console.error('POST /api/groups/:groupId/settlements failed:', error);
-    res.status(500).json({ error: 'Gagal mencatat pelunasan.' });
+    sendRouteError(res, error, 'Gagal mencatat pelunasan.');
+  }
+});
+
+app.delete('/api/groups/:groupId/settlements/:settlementId', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const groupId = parsePositiveInt(req.params.groupId);
+    const settlementId = parsePositiveInt(req.params.settlementId);
+    if (!groupId || !settlementId) {
+      res.status(400).json({ error: 'Parameter tidak valid.' });
+      return;
+    }
+    const user = await resolveCurrentUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Sesi tidak valid.' });
+      return;
+    }
+    const group = await getGroupDetailById(groupId, user.id);
+    if (!group || !group.canEdit) {
+      res.status(403).json({ error: 'Anda tidak memiliki izin menghapus pelunasan.' });
+      return;
+    }
+    await deleteSettlementFromGroup(groupId, settlementId);
+    const updated = await getGroupDetailById(groupId, user.id);
+    res.json({ group: updated });
+  } catch (error) {
+    console.error('DELETE /api/groups/:groupId/settlements/:settlementId failed:', error);
+    sendRouteError(res, error, 'Gagal menghapus pelunasan.');
   }
 });
 

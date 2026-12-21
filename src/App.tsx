@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
-import { Home, LayoutGrid, Plus, User } from 'lucide-react';
+import { Camera, LayoutGrid, Plus, User } from 'lucide-react';
 import { auth, authFetch, logOut } from './lib/firebase.ts';
 import type {
   GroupCategory,
@@ -14,6 +14,7 @@ import { LandingView } from './components/LandingView.tsx';
 import { DashboardView } from './components/DashboardView.tsx';
 import { GroupDetailView } from './components/GroupDetailView.tsx';
 import { ProfileView } from './components/ProfileView.tsx';
+import { ReceiptScannerView } from './components/ReceiptScannerView.tsx';
 import { AuthModal } from './components/AuthModal.tsx';
 import { CreateGroupModal } from './components/CreateGroupModal.tsx';
 
@@ -30,7 +31,7 @@ interface DemoCardInfo {
   savedTransferCount: number;
 }
 
-type Screen = 'landing' | 'dashboard' | 'group' | 'profile';
+type Screen = 'receipt' | 'landing' | 'dashboard' | 'group' | 'profile';
 
 export default function App() {
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
@@ -40,7 +41,7 @@ export default function App() {
   const [loadingGroups, setLoadingGroups] = useState(false);
   const [demos, setDemos] = useState<DemoCardInfo[]>([]);
 
-  const [screen, setScreen] = useState<Screen>('landing');
+  const [screen, setScreen] = useState<Screen>('receipt');
   const [activeGroup, setActiveGroup] = useState<GroupDetail | null>(null);
   const [activeIsDemo, setActiveIsDemo] = useState(false);
   const [loadingGroup, setLoadingGroup] = useState(false);
@@ -153,17 +154,27 @@ export default function App() {
     const inviteCode = params.get('group');
     if (inviteCode) {
       openGroupByInviteCode(inviteCode);
-    } else if (firebaseUser && screen === 'landing') {
-      setScreen('dashboard');
     }
-  }, [authReady, firebaseUser, openGroupByInviteCode]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [authReady, openGroupByInviteCode]);
 
-  function goHome() {
+  function goReceipt() {
+    updateUrlGroupParam(null);
+    setActiveGroup(null);
+    setActiveIsDemo(false);
+    setGlobalError(null);
+    setScreen('receipt');
+  }
+
+  function goGroups() {
     updateUrlGroupParam(null);
     setActiveGroup(null);
     setActiveIsDemo(false);
     setGlobalError(null);
     setScreen(firebaseUser ? 'dashboard' : 'landing');
+  }
+
+  function goHome() {
+    goGroups();
   }
 
   function handleGetStarted() {
@@ -235,11 +246,15 @@ export default function App() {
 
   async function handleDeleteExpense(expenseId: number) {
     if (!activeGroup) return;
-    const res = await authFetch(`/api/groups/${activeGroup.id}/expenses/${expenseId}`, {
+    const isSettlement = expenseId < 0;
+    const url = isSettlement
+      ? `/api/groups/${activeGroup.id}/settlements/${Math.abs(expenseId)}`
+      : `/api/groups/${activeGroup.id}/expenses/${expenseId}`;
+    const res = await authFetch(url, {
       method: 'DELETE',
     });
     const data = await res.json();
-    if (!res.ok) throw new Error(data.error ?? 'Gagal menghapus pengeluaran.');
+    if (!res.ok) throw new Error(data.error ?? 'Gagal menghapus catatan.');
     setActiveGroup(data.group);
     await loadProfileAndGroups();
   }
@@ -323,7 +338,7 @@ export default function App() {
     updateUrlGroupParam(null);
     setActiveGroup(null);
     setActiveIsDemo(false);
-    setScreen('landing');
+    setScreen('receipt');
   }
 
   return (
@@ -334,7 +349,7 @@ export default function App() {
           {/* Zone 1: Brand wordmark only */}
           <button
             type="button"
-            onClick={goHome}
+            onClick={goReceipt}
             className="text-lg font-extrabold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
           >
             Patung
@@ -342,76 +357,46 @@ export default function App() {
 
           {/* Zone 2: Concise single-line nav links */}
           <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600">
-            {firebaseUser ? (
-              <>
-                <button
-                  type="button"
-                  onClick={() => {
-                    updateUrlGroupParam(null);
-                    setScreen('dashboard');
-                  }}
-                  className={`whitespace-nowrap shrink-0 hover:text-slate-900 transition-colors ${
-                    screen === 'dashboard' ? 'text-slate-900 font-semibold' : ''
-                  }`}
-                >
-                  Grup Saya
-                </button>
-                <button
-                  type="button"
-                  onClick={() => openGroupByInviteCode('demo-kos')}
-                  className="whitespace-nowrap shrink-0 hover:text-slate-900 transition-colors"
-                >
-                  Contoh Grup
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    updateUrlGroupParam(null);
-                    setScreen('profile');
-                  }}
-                  className={`whitespace-nowrap shrink-0 hover:text-slate-900 transition-colors ${
-                    screen === 'profile' ? 'text-slate-900 font-semibold' : ''
-                  }`}
-                >
-                  Profil
-                </button>
-              </>
-            ) : (
-              <>
-                <a
-                  href="#cara-kerja"
-                  onClick={(e) => {
-                    if (screen !== 'landing') {
-                      e.preventDefault();
-                      goHome();
-                    }
-                  }}
-                  className="whitespace-nowrap shrink-0 hover:text-slate-900 transition-colors"
-                >
-                  Cara Kerja
-                </a>
-                <button
-                  type="button"
-                  onClick={() => openGroupByInviteCode('demo-kos')}
-                  className="whitespace-nowrap shrink-0 hover:text-slate-900 transition-colors"
-                >
-                  Contoh Kos
-                </button>
-                <button
-                  type="button"
-                  onClick={() => openGroupByInviteCode('demo-makan')}
-                  className="whitespace-nowrap shrink-0 hover:text-slate-900 transition-colors"
-                >
-                  Contoh Makan
-                </button>
-                <button
-                  type="button"
-                  onClick={() => openGroupByInviteCode('demo-trip')}
-                  className="whitespace-nowrap shrink-0 hover:text-slate-900 transition-colors"
-                >
-                  Contoh Liburan
-                </button>
-              </>
+            <button
+              type="button"
+              onClick={goReceipt}
+              className={`whitespace-nowrap shrink-0 hover:text-slate-900 transition-colors ${
+                screen === 'receipt' ? 'text-slate-900 font-semibold' : ''
+              }`}
+            >
+              Foto Struk
+            </button>
+            <button
+              type="button"
+              onClick={goGroups}
+              className={`whitespace-nowrap shrink-0 hover:text-slate-900 transition-colors ${
+                screen === 'dashboard' || screen === 'landing' ? 'text-slate-900 font-semibold' : ''
+              }`}
+            >
+              Grup Patungan
+            </button>
+            <button
+              type="button"
+              onClick={() => openGroupByInviteCode('demo-kos')}
+              className={`whitespace-nowrap shrink-0 hover:text-slate-900 transition-colors ${
+                screen === 'group' && activeIsDemo ? 'text-slate-900 font-semibold' : ''
+              }`}
+            >
+              Contoh Grup
+            </button>
+            {firebaseUser && (
+              <button
+                type="button"
+                onClick={() => {
+                  updateUrlGroupParam(null);
+                  setScreen('profile');
+                }}
+                className={`whitespace-nowrap shrink-0 hover:text-slate-900 transition-colors ${
+                  screen === 'profile' ? 'text-slate-900 font-semibold' : ''
+                }`}
+              >
+                Profil
+              </button>
             )}
           </nav>
 
@@ -488,6 +473,8 @@ export default function App() {
             onSave={handleSaveProfile}
             onSignOut={handleSignOut}
           />
+        ) : screen === 'receipt' ? (
+          <ReceiptScannerView onOpenGroups={goGroups} />
         ) : (
           <LandingView
             demos={demos}
@@ -497,10 +484,10 @@ export default function App() {
         )}
       </main>
 
-      {/* Footer (desktop & landing) */}
+      {/* Footer (desktop) */}
       <footer className="hidden lg:block border-t border-slate-200 bg-white mt-auto">
-        <div className="max-w-6xl mx-auto px-6 py-6 flex items-center justify-between text-xs text-slate-500">
-          <span>Patung — Aplikasi patungan &amp; penyederhanaan utang kelompok</span>
+        <div className="max-w-6xl mx-auto px-6 py-5 flex items-center justify-between text-xs text-slate-500">
+          <span>Patung — Bagi struk cepat &amp; patungan kelompok</span>
           <span>PostgreSQL · Express · React</span>
         </div>
       </footer>
@@ -512,24 +499,26 @@ export default function App() {
       >
         <button
           type="button"
-          onClick={goHome}
+          onClick={goReceipt}
           className={`h-full flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium ${
-            screen === 'landing' || screen === 'dashboard' ? 'text-teal-700' : 'text-slate-500'
+            screen === 'receipt' ? 'text-teal-700' : 'text-slate-500'
           }`}
         >
-          {firebaseUser ? <LayoutGrid className="w-5 h-5" /> : <Home className="w-5 h-5" />}
-          <span>{firebaseUser ? 'Grup' : 'Beranda'}</span>
+          <Camera className="w-5 h-5" />
+          <span>Foto Struk</span>
         </button>
 
         <button
           type="button"
-          onClick={() => openGroupByInviteCode('demo-kos')}
+          onClick={goGroups}
           className={`h-full flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium ${
-            screen === 'group' ? 'text-teal-700' : 'text-slate-500'
+            screen === 'landing' || screen === 'dashboard' || screen === 'group'
+              ? 'text-teal-700'
+              : 'text-slate-500'
           }`}
         >
-          <Plus className="w-5 h-5" />
-          <span>Contoh</span>
+          <LayoutGrid className="w-5 h-5" />
+          <span>Grup</span>
         </button>
 
         <button
