@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { Camera, LayoutGrid, Plus, User } from 'lucide-react';
 import {
   authFetch,
@@ -16,13 +16,26 @@ import type {
   TransferEdge,
   UserProfile,
 } from './shared/types.ts';
-import { LandingView } from './components/LandingView.tsx';
-import { DashboardView } from './components/DashboardView.tsx';
-import { GroupDetailView } from './components/GroupDetailView.tsx';
-import { ProfileView } from './components/ProfileView.tsx';
 import { ReceiptScannerView } from './components/ReceiptScannerView.tsx';
-import { AuthModal } from './components/AuthModal.tsx';
-import { CreateGroupModal } from './components/CreateGroupModal.tsx';
+
+const LandingView = lazy(() =>
+  import('./components/LandingView.tsx').then((m) => ({ default: m.LandingView })),
+);
+const DashboardView = lazy(() =>
+  import('./components/DashboardView.tsx').then((m) => ({ default: m.DashboardView })),
+);
+const GroupDetailView = lazy(() =>
+  import('./components/GroupDetailView.tsx').then((m) => ({ default: m.GroupDetailView })),
+);
+const ProfileView = lazy(() =>
+  import('./components/ProfileView.tsx').then((m) => ({ default: m.ProfileView })),
+);
+const AuthModal = lazy(() =>
+  import('./components/AuthModal.tsx').then((m) => ({ default: m.AuthModal })),
+);
+const CreateGroupModal = lazy(() =>
+  import('./components/CreateGroupModal.tsx').then((m) => ({ default: m.CreateGroupModal })),
+);
 
 interface DemoCardInfo {
   inviteCode: string;
@@ -484,46 +497,50 @@ export default function App() {
 
         {loadingGroup ? (
           <div className="py-20 text-center text-sm text-slate-500">Memuat data grup...</div>
-        ) : screen === 'group' && activeGroup ? (
-          <GroupDetailView
-            group={activeGroup}
-            isDemo={activeIsDemo}
-            isAuthenticated={Boolean(authUser)}
-            onBack={goHome}
-            onRequestAuth={() => setAuthModalOpen(true)}
-            onCreateOwnGroup={handleGetStarted}
-            onJoinGroup={handleJoinGroup}
-            onSaveExpense={handleSaveExpense}
-            onDeleteExpense={handleDeleteExpense}
-            onSettleTransfer={handleSettleTransfer}
-            onAddMember={handleAddMember}
-            onUpdateMember={handleUpdateMember}
-            onDeleteMember={handleDeleteMember}
-            onDeleteGroup={handleDeleteGroup}
-          />
-        ) : screen === 'dashboard' && authUser ? (
-          <DashboardView
-            userName={profile?.displayName ?? authUser.displayName ?? 'Teman'}
-            groups={groups}
-            loading={loadingGroups}
-            onCreateGroup={() => setCreateModalOpen(true)}
-            onSelectGroup={(code) => openGroupByInviteCode(code)}
-            onOpenDemo={(code) => openGroupByInviteCode(code)}
-          />
-        ) : screen === 'profile' && profile ? (
-          <ProfileView
-            profile={profile}
-            onSave={handleSaveProfile}
-            onSignOut={handleSignOut}
-          />
         ) : screen === 'receipt' ? (
           <ReceiptScannerView key={receiptResetKey} onOpenGroups={goGroups} />
         ) : (
-          <LandingView
-            demos={demos}
-            onGetStarted={handleGetStarted}
-            onOpenDemo={(code) => openGroupByInviteCode(code)}
-          />
+          <Suspense fallback={<div className="py-16 text-center text-sm text-slate-500">Memuat...</div>}>
+            {screen === 'group' && activeGroup ? (
+              <GroupDetailView
+                group={activeGroup}
+                isDemo={activeIsDemo}
+                isAuthenticated={Boolean(authUser)}
+                onBack={goHome}
+                onRequestAuth={() => setAuthModalOpen(true)}
+                onCreateOwnGroup={handleGetStarted}
+                onJoinGroup={handleJoinGroup}
+                onSaveExpense={handleSaveExpense}
+                onDeleteExpense={handleDeleteExpense}
+                onSettleTransfer={handleSettleTransfer}
+                onAddMember={handleAddMember}
+                onUpdateMember={handleUpdateMember}
+                onDeleteMember={handleDeleteMember}
+                onDeleteGroup={handleDeleteGroup}
+              />
+            ) : screen === 'dashboard' && authUser ? (
+              <DashboardView
+                userName={profile?.displayName ?? authUser.displayName ?? 'Teman'}
+                groups={groups}
+                loading={loadingGroups}
+                onCreateGroup={() => setCreateModalOpen(true)}
+                onSelectGroup={(code) => openGroupByInviteCode(code)}
+                onOpenDemo={(code) => openGroupByInviteCode(code)}
+              />
+            ) : screen === 'profile' && profile ? (
+              <ProfileView
+                profile={profile}
+                onSave={handleSaveProfile}
+                onSignOut={handleSignOut}
+              />
+            ) : (
+              <LandingView
+                demos={demos}
+                onGetStarted={handleGetStarted}
+                onOpenDemo={(code) => openGroupByInviteCode(code)}
+              />
+            )}
+          </Suspense>
         )}
       </main>
 
@@ -584,26 +601,34 @@ export default function App() {
       </nav>
 
       {/* Modals */}
-      <AuthModal
-        isOpen={authModalOpen}
-        onClose={() => setAuthModalOpen(false)}
-        onSuccess={() => {
-          if (screen === 'landing') {
-            setScreen('dashboard');
-          }
-          loadProfileAndGroups();
-          if (activeGroup && !activeIsDemo) {
-            openGroupByInviteCode(activeGroup.inviteCode);
-          }
-        }}
-      />
+      {authModalOpen && (
+        <Suspense fallback={null}>
+          <AuthModal
+            isOpen={authModalOpen}
+            onClose={() => setAuthModalOpen(false)}
+            onSuccess={() => {
+              if (screen === 'landing') {
+                setScreen('dashboard');
+              }
+              loadProfileAndGroups();
+              if (activeGroup && !activeIsDemo) {
+                openGroupByInviteCode(activeGroup.inviteCode);
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
-      <CreateGroupModal
-        isOpen={createModalOpen}
-        onClose={() => setCreateModalOpen(false)}
-        currentUserName={profile?.displayName ?? authUser?.displayName ?? 'Saya'}
-        onCreate={handleCreateGroup}
-      />
+      {createModalOpen && (
+        <Suspense fallback={null}>
+          <CreateGroupModal
+            isOpen={createModalOpen}
+            onClose={() => setCreateModalOpen(false)}
+            currentUserName={profile?.displayName ?? authUser?.displayName ?? 'Saya'}
+            onCreate={handleCreateGroup}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

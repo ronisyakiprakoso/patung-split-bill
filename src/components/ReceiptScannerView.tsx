@@ -699,6 +699,7 @@ export function ReceiptScannerView({ onOpenGroups }: ReceiptScannerViewProps) {
                 <img
                   src="/assets/aistudio/image_f2f314e3.png"
                   alt="Contoh foto struk Klappertaart Huize & Resto"
+                  fetchPriority="high"
                   className="w-full h-full max-h-[380px] object-cover opacity-90 group-hover:scale-[1.02] transition-transform duration-300"
                 />
                 <div className="absolute inset-0 bg-gradient-to-t from-slate-950/90 via-slate-950/30 to-transparent" />
