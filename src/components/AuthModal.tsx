@@ -5,7 +5,7 @@ import {
   registerWithEmail,
   signInWithEmail,
   signInWithGoogle,
-} from '../lib/firebase.ts';
+} from '../lib/supabaseAuth.ts';
 
 interface AuthModalProps {
   isOpen: boolean;
@@ -20,20 +20,19 @@ export function AuthModal({ isOpen, onClose, onSuccess, subtitle }: AuthModalPro
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [info, setInfo] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
   if (!isOpen) return null;
 
   async function handleGoogle() {
     setError(null);
+    setInfo(null);
     setLoading(true);
     try {
       await signInWithGoogle();
-      onSuccess?.();
-      onClose();
     } catch (err) {
       setError(getFriendlyAuthError(err));
-    } finally {
       setLoading(false);
     }
   }
@@ -41,6 +40,7 @@ export function AuthModal({ isOpen, onClose, onSuccess, subtitle }: AuthModalPro
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     setError(null);
+    setInfo(null);
     if (!email.trim() || !password) {
       setError('Email dan kata sandi wajib diisi.');
       return;
@@ -53,11 +53,20 @@ export function AuthModal({ isOpen, onClose, onSuccess, subtitle }: AuthModalPro
     try {
       if (mode === 'login') {
         await signInWithEmail(email, password);
+        onSuccess?.();
+        onClose();
       } else {
-        await registerWithEmail(name, email, password);
+        const result = await registerWithEmail(name, email, password);
+        if (result.needsEmailConfirmation) {
+          setInfo(
+            'Akun berhasil dibuat. Silakan cek kotak masuk email Anda untuk konfirmasi sebelum masuk.',
+          );
+          setMode('login');
+        } else {
+          onSuccess?.();
+          onClose();
+        }
       }
-      onSuccess?.();
-      onClose();
     } catch (err) {
       setError(getFriendlyAuthError(err));
     } finally {
@@ -215,6 +224,12 @@ export function AuthModal({ isOpen, onClose, onSuccess, subtitle }: AuthModalPro
                 />
               </div>
             </div>
+
+            {info && (
+              <p className="text-sm text-teal-800 bg-teal-50 border border-teal-200 rounded-xl px-3.5 py-2.5" role="status">
+                {info}
+              </p>
+            )}
 
             {error && (
               <p className="text-sm text-rose-700 bg-rose-50 border border-rose-200 rounded-xl px-3.5 py-2.5" role="alert">

@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
-import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
 import { Camera, LayoutGrid, Plus, User } from 'lucide-react';
-import { auth, authFetch, logOut } from './lib/firebase.ts';
+import {
+  authFetch,
+  getAccessToken,
+  getSupabaseBrowserClient,
+  logOut,
+  mapSupabaseUser,
+  type AuthUser,
+} from './lib/supabaseAuth.ts';
 import type {
   GroupCategory,
   GroupDetail,
@@ -34,7 +40,7 @@ interface DemoCardInfo {
 type Screen = 'receipt' | 'landing' | 'dashboard' | 'group' | 'profile';
 
 export default function App() {
-  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [groups, setGroups] = useState<GroupSummaryCard[]>([]);
@@ -74,7 +80,8 @@ export default function App() {
   }, []);
 
   const loadProfileAndGroups = useCallback(async () => {
-    if (!auth.currentUser) {
+    const token = await getAccessToken();
+    if (!token) {
       setProfile(null);
       setGroups([]);
       return;
@@ -107,8 +114,8 @@ export default function App() {
       setGlobalError(null);
       try {
         const headers: HeadersInit = {};
-        if (auth.currentUser) {
-          const token = await auth.currentUser.getIdToken();
+        const token = await getAccessToken();
+        if (token) {
           headers['Authorization'] = `Bearer ${token}`;
         }
         const res = await fetch(`/api/public/groups/${encodeURIComponent(inviteCode)}`, {
@@ -132,20 +139,51 @@ export default function App() {
     [updateUrlGroupParam],
   );
 
-  // Initial auth & demos listener
+  // Initial auth & demos listener (Supabase Auth)
   useEffect(() => {
     loadDemos();
-    const unsub = onAuthStateChanged(auth, (user) => {
-      setFirebaseUser(user);
+    let active = true;
+    let unsubscribe: (() => void) | undefined;
+
+    getSupabaseBrowserClient().then(async (client) => {
+      if (!active) return;
+      if (!client) {
+        setAuthUser(null);
+        setAuthReady(true);
+        return;
+      }
+
+      const { data } = await client.auth.getSession();
+      if (!active) return;
+      const initialUser = mapSupabaseUser(data.session?.user ?? null);
+      setAuthUser(initialUser);
       setAuthReady(true);
-      if (user) {
+      if (initialUser) {
         loadProfileAndGroups();
       } else {
         setProfile(null);
         setGroups([]);
       }
+
+      const { data: sub } = client.auth.onAuthStateChange((_event, session) => {
+        if (!active) return;
+        const nextUser = mapSupabaseUser(session?.user ?? null);
+        setAuthUser(nextUser);
+        setAuthReady(true);
+        if (nextUser) {
+          loadProfileAndGroups();
+        } else {
+          setProfile(null);
+          setGroups([]);
+        }
+      });
+      unsubscribe = () => sub.subscription.unsubscribe();
     });
-    return () => unsub();
+
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
   }, [loadDemos, loadProfileAndGroups]);
 
   // Open invite link from ?group=<code> on initial mount
@@ -175,7 +213,7 @@ export default function App() {
     setActiveGroup(null);
     setActiveIsDemo(false);
     setGlobalError(null);
-    setScreen(firebaseUser ? 'dashboard' : 'landing');
+    setScreen(authUser ? 'dashboard' : 'landing');
   }
 
   function goHome() {
@@ -183,7 +221,7 @@ export default function App() {
   }
 
   function handleGetStarted() {
-    if (firebaseUser) {
+    if (authUser) {
       setCreateModalOpen(true);
     } else {
       setAuthModalOpen(true);
@@ -389,7 +427,7 @@ export default function App() {
             >
               Contoh Grup
             </button>
-            {firebaseUser && (
+            {authUser && (
               <button
                 type="button"
                 onClick={() => {
@@ -407,7 +445,7 @@ export default function App() {
 
           {/* Zone 3: 1 primary action */}
           <div className="shrink-0">
-            {firebaseUser ? (
+            {authUser ? (
               <button
                 type="button"
                 onClick={() => setCreateModalOpen(true)}
@@ -450,7 +488,7 @@ export default function App() {
           <GroupDetailView
             group={activeGroup}
             isDemo={activeIsDemo}
-            isAuthenticated={Boolean(firebaseUser)}
+            isAuthenticated={Boolean(authUser)}
             onBack={goHome}
             onRequestAuth={() => setAuthModalOpen(true)}
             onCreateOwnGroup={handleGetStarted}
@@ -463,9 +501,9 @@ export default function App() {
             onDeleteMember={handleDeleteMember}
             onDeleteGroup={handleDeleteGroup}
           />
-        ) : screen === 'dashboard' && firebaseUser ? (
+        ) : screen === 'dashboard' && authUser ? (
           <DashboardView
-            userName={profile?.displayName ?? firebaseUser.displayName ?? 'Teman'}
+            userName={profile?.displayName ?? authUser.displayName ?? 'Teman'}
             groups={groups}
             loading={loadingGroups}
             onCreateGroup={() => setCreateModalOpen(true)}
@@ -529,7 +567,7 @@ export default function App() {
         <button
           type="button"
           onClick={() => {
-            if (firebaseUser) {
+            if (authUser) {
               updateUrlGroupParam(null);
               setScreen('profile');
             } else {
@@ -541,7 +579,7 @@ export default function App() {
           }`}
         >
           <User className="w-5 h-5" />
-          <span>{firebaseUser ? 'Profil' : 'Masuk'}</span>
+          <span>{authUser ? 'Profil' : 'Masuk'}</span>
         </button>
       </nav>
 
@@ -563,7 +601,7 @@ export default function App() {
       <CreateGroupModal
         isOpen={createModalOpen}
         onClose={() => setCreateModalOpen(false)}
-        currentUserName={profile?.displayName ?? firebaseUser?.displayName ?? 'Saya'}
+        currentUserName={profile?.displayName ?? authUser?.displayName ?? 'Saya'}
         onCreate={handleCreateGroup}
       />
     </div>
