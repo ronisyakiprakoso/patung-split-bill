@@ -79,7 +79,7 @@ async function compressImageToJpeg(file: File): Promise<{ dataUrl: string; base6
     const img = new Image();
     img.onload = () => {
       try {
-        const maxSide = 1400;
+        const maxSide = 1024;
         let { width, height } = img;
         if (width > maxSide || height > maxSide) {
           const ratio = Math.min(maxSide / width, maxSide / height);
@@ -95,7 +95,7 @@ async function compressImageToJpeg(file: File): Promise<{ dataUrl: string; base6
           return;
         }
         ctx.drawImage(img, 0, 0, width, height);
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.72);
         const base64 = dataUrl.split(',')[1] ?? '';
         resolve({ dataUrl, base64, mimeType: 'image/jpeg' });
       } catch (err) {

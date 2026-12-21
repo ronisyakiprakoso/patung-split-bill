@@ -42,6 +42,7 @@ export default function App() {
   const [demos, setDemos] = useState<DemoCardInfo[]>([]);
 
   const [screen, setScreen] = useState<Screen>('receipt');
+  const [receiptResetKey, setReceiptResetKey] = useState(0);
   const [activeGroup, setActiveGroup] = useState<GroupDetail | null>(null);
   const [activeIsDemo, setActiveIsDemo] = useState(false);
   const [loadingGroup, setLoadingGroup] = useState(false);
@@ -157,12 +158,16 @@ export default function App() {
     }
   }, [authReady, openGroupByInviteCode]);
 
-  function goReceipt() {
+  function goReceipt(reset = false) {
     updateUrlGroupParam(null);
     setActiveGroup(null);
     setActiveIsDemo(false);
     setGlobalError(null);
+    if (reset) {
+      setReceiptResetKey((k) => k + 1);
+    }
     setScreen('receipt');
+    window.scrollTo({ top: 0 });
   }
 
   function goGroups() {
@@ -349,8 +354,8 @@ export default function App() {
           {/* Zone 1: Brand wordmark only */}
           <button
             type="button"
-            onClick={goReceipt}
-            className="text-lg font-extrabold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
+            onClick={() => goReceipt(true)}
+            className="text-lg font-extrabold tracking-tight text-slate-900 whitespace-nowrap shrink-0 cursor-pointer"
           >
             Patung
           </button>
@@ -359,7 +364,7 @@ export default function App() {
           <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600">
             <button
               type="button"
-              onClick={goReceipt}
+              onClick={() => goReceipt(false)}
               className={`whitespace-nowrap shrink-0 hover:text-slate-900 transition-colors ${
                 screen === 'receipt' ? 'text-slate-900 font-semibold' : ''
               }`}
@@ -474,7 +479,7 @@ export default function App() {
             onSignOut={handleSignOut}
           />
         ) : screen === 'receipt' ? (
-          <ReceiptScannerView onOpenGroups={goGroups} />
+          <ReceiptScannerView key={receiptResetKey} onOpenGroups={goGroups} />
         ) : (
           <LandingView
             demos={demos}
@@ -499,7 +504,7 @@ export default function App() {
       >
         <button
           type="button"
-          onClick={goReceipt}
+          onClick={() => goReceipt(false)}
           className={`h-full flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium ${
             screen === 'receipt' ? 'text-teal-700' : 'text-slate-500'
           }`}
